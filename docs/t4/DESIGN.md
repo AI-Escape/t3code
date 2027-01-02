@@ -808,3 +808,28 @@ connections from outside.
   own port answers 500. A write that began is done first, and only then is it `ok`.
 - **The main thread decides about tokens**, and the thread remembers a good one for a minute, by its
   hash. A box whose token is withdrawn can therefore send files for one more minute.
+
+## The files of a new disk (AI-944)
+
+A session's next disk got only the folders named exactly like its issues. Everything else in
+`~/private` and `~/artifacts` was safe on this machine and never came back.
+
+- **The box's own file list decides, not folder names.** Before a disk goes, T3 compares every file on
+  it with this machine anyway. It keeps that list now (`sessionBoxHomeFileList.ts`). It goes file by
+  file, because two sessions can use the same folder name: a file that this machine has in another
+  version than the list says is another session's, and stays here. The folders of the session's issues
+  still go whole and first, because parents put files there for a child.
+- **What a box sends after its list counts as its own**, so that it also comes back when the disk is lost
+  without a stop. Only the thread that takes those files knows them, so it keeps the lists, and the main
+  thread never packs or reads one.
+- **A disk goes only with a saved list.** `homeFilesListed` says so, beside `homeFoldersCopied`. That one
+  still decides alone how a wake treats the disk: a box that stopped before there were lists is looked
+  at once more, but must not get less when it starts.
+- **The first list of a new disk keeps what that disk did not get yet**, or a transfer that was cut off,
+  or a file over a limit, would be forgotten. T3 cannot tell such a file from one the session deleted
+  before that first stop, so that one comes back once more.
+- **A disk that ran since T3 last compared it gets only files it lacks**, never another version of one:
+  the version on the disk can be newer. What a disk of its own lacks in `~/artifacts` follows after the
+  start, because looking through all of it first would hold up every wake.
+- **A finished session that is opened again gets a new box**, which starts from the lists of its earlier
+  ones until it has its own.

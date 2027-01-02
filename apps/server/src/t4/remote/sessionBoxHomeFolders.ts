@@ -85,7 +85,12 @@ export interface HomeFileEntry {
   readonly rel: string;
   readonly size: number;
   readonly mtimeMs: number;
+  /** Goes to the box after all others, so that it takes no room from them (AI-944). */
+  readonly isLast?: true;
 }
+
+const smallestFirst = (a: HomeFileEntry, b: HomeFileEntry): number =>
+  Number(a.isLast === true) - Number(b.isLast === true) || a.size - b.size;
 
 export type TreeEntry =
   | { readonly kind: "folder"; readonly rel: string }
@@ -539,10 +544,16 @@ async function keepBeside(path: string, stat: NodeFS.Stats): Promise<string> {
 // A linked file can be on its way for a reply while the check before a stop wants it too.
 const partsInUse = new Set<string>();
 
+interface PulledFile {
+  /** Whether mserv's copy is new. */
+  readonly wrote: boolean;
+  /** mserv's copy when it is what the box has, else null. */
+  readonly held: HomeFileEntry | null;
+}
+
 /**
  * Copies a file of any size in ranges into a hidden part file beside its destination, then renames
  * it in. The part is named after the file's size and time, so a later try carries on from it.
- * Returns whether mserv's copy was replaced.
  */
 async function pullLargeFile(input: {
   readonly folder: HomeFolder;
@@ -554,7 +565,7 @@ async function pullLargeFile(input: {
   readonly mtimeMs: number;
   readonly mode: number | undefined;
   readonly notes: PullNotes;
-}): Promise<boolean> {
+}): Promise<PulledFile> {
   const { folder, homeDir, rel, size, mtimeMs, session, notes } = input;
   const dir = NodePath.dirname(await destinationPath(folder, homeDir, rel));
   const partPrefix = `.${sha256Hex(NodePath.basename(rel)).slice(0, 16)}.t4-part-`;
@@ -622,24 +633,28 @@ async function pullLargeFile(input: {
         const local = await locateFile(folder, homeDir, rel, { create: false });
         const decision =
           local.kind === "file" ? folder.decideCopy(local.stat, { rel, size, mtimeMs }) : "copy";
-        if (decision === "copied" || decision === "mserv_stays") {
+        if (local.kind === "file" && (decision === "copied" || decision === "mserv_stays")) {
           await NodeFS.promises.rm(partPath, { force: true });
           if (decision === "mserv_stays") noteName(notes.mservKept, rel);
-          return false;
+          return { wrote: false, held: heldAs(local.stat, rel, size) };
         }
         if (decision === "copy_beside" && local.kind === "file") {
           noteName(notes.movedAside, `${rel} -> ${await keepBeside(local.path, local.stat)}`);
         } else if (local.kind === "file" && local.stat.size < size) noteName(notes.replaced, rel);
       }
       await NodeFS.promises.rename(partPath, dest);
-      return true;
+      return { wrote: true, held: { rel, size, mtimeMs } };
     });
   } finally {
     partsInUse.delete(partPath);
   }
 }
 
-/** Copies one listed file to mserv unless it is already there. Returns whether it wrote anything. */
+/** mserv's copy, or null when its size says that it is another version than the box's. */
+const heldAs = (local: NodeFS.Stats, rel: string, size: number): HomeFileEntry | null =>
+  local.size === size ? { rel, size, mtimeMs: local.mtimeMs } : null;
+
+/** Copies one listed file to mserv unless it is already there. */
 async function pullFile(
   folder: HomeFolder,
   target: SessionBoxTarget,
@@ -647,13 +662,15 @@ async function pullFile(
   session: CopySession,
   file: RemoteFile,
   notes: PullNotes,
-): Promise<boolean> {
+): Promise<PulledFile> {
   const local = await locateFile(folder, homeDir, file.rel, { create: false });
   if (local.kind === "invalid") throw new Error(local.reason, { cause: local.cause });
   if (local.kind === "file") {
     const decision = folder.decideCopy(local.stat, file);
     if (decision === "mserv_stays") noteName(notes.mservKept, file.rel);
-    if (decision === "copied" || decision === "mserv_stays") return false;
+    if (decision === "copied" || decision === "mserv_stays") {
+      return { wrote: false, held: heldAs(local.stat, file.rel, file.size) };
+    }
   }
 
   const remotePath = `${REMOTE_HOME}/${folder.name}/${file.rel}`;
@@ -669,8 +686,11 @@ async function pullFile(
   // A file deleted after the listing fails its read too; the stat below decides what that means.
   readRequest?.catch(() => undefined);
   const stat = await statRequest;
-  if (!stat.exists || stat.type !== "file") return false;
-  if (stat.realPath && NodePath.posix.resolve(stat.realPath) !== remotePath) return false;
+  const isGone =
+    !stat.exists ||
+    stat.type !== "file" ||
+    (stat.realPath && NodePath.posix.resolve(stat.realPath) !== remotePath);
+  if (isGone) return { wrote: false, held: null };
 
   const first = readRequest === null ? null : await readRequest;
   if (first !== null && !first.truncated) {
@@ -689,7 +709,11 @@ async function pullFile(
     if (isWritten && local.kind === "file" && local.stat.size < written.size) {
       noteName(notes.replaced, file.rel);
     }
-    return isWritten;
+    const { size, mtimeMs } = written;
+    return {
+      wrote: isWritten,
+      held: mtimeMs === null ? null : { rel: file.rel, size, mtimeMs },
+    };
   }
   const size = stat.size ?? file.size;
   const mtimeMs = stat.mtimeMs ?? file.mtimeMs;
@@ -709,15 +733,15 @@ async function pullFile(
 
 /**
  * Brings files mserv lacks in archives, smallest first, and adds each that is there afterwards to
- * `copied`. It never replaces a file, and leaves out whatever goes wrong: the caller copies every
- * file that is not in `copied` by itself.
+ * `copied`, with mserv's copy. It never replaces a file, and leaves out whatever goes wrong: the
+ * caller copies every file that is not in `copied` by itself.
  */
 async function pullInArchives(
   folder: HomeFolder,
   input: { readonly target: SessionBoxTarget; readonly homeDir: string },
   session: CopySession,
   missing: ReadonlyArray<RemoteFile>,
-  copied: Set<RemoteFile>,
+  copied: Map<RemoteFile, HomeFileEntry>,
   oneByOne: NotedNames,
 ): Promise<void> {
   if (missing.length < ARCHIVE_MIN_FILES) return;
@@ -796,7 +820,8 @@ async function pullInArchives(
       session.compared();
       const local = await locateFile(folder, homeDir, file.rel, { create: false });
       if (local.kind === "file" && folder.decideCopy(local.stat, file) === "copied") {
-        copied.add(file);
+        const { size, mtimeMs } = local.stat;
+        copied.set(file, { rel: file.rel, size, mtimeMs });
       }
     });
   }
@@ -816,6 +841,12 @@ export interface PulledFolder extends PullNotes {
   readonly failed: NotedNames;
   /** Names the folder's rules leave on the box. */
   readonly leftOut: NotedNames;
+  /** The files of the box, or null when the folder was not listed and compared in full. */
+  readonly compared: {
+    /** mserv's copies of those it holds as the box has them. */
+    readonly held: ReadonlyArray<HomeFileEntry>;
+    readonly notHeld: ReadonlySet<string>;
+  } | null;
 }
 
 async function pullFolder(
@@ -837,7 +868,14 @@ async function pullFolder(
     if (noted.failed.count >= PULL_MAX_FAILED_FILES) throw cause;
   };
   let pulled = 0;
-  const inArchives = new Set<RemoteFile>();
+  const inArchives = new Map<RemoteFile, HomeFileEntry>();
+  const held: Array<HomeFileEntry> = [];
+  const notHeld = new Set<string>();
+  let isCompared = false;
+  const noteHeld = (file: HomeFileEntry) => {
+    held.push(file);
+    notHeld.delete(file.rel);
+  };
   const tookMs = { list: 0, compare: 0, archives: 0, singles: 0 };
   let stepStartedAt = performance.now();
   const finished = (step: keyof typeof tookMs) => {
@@ -852,6 +890,7 @@ async function pullFolder(
     inArchives: inArchives.size,
     tookMs,
     failure,
+    compared: isCompared ? { held, notHeld } : null,
   });
   try {
     const listed = await listRemoteFiles(folder, input.target, session, {
@@ -865,17 +904,22 @@ async function pullFolder(
     await drainQueue(listed, COMPARE_AT_ONCE, async (file) => {
       session.compared();
       const local = await locateFile(folder, input.homeDir, file.rel, { create: false, seen });
-      if (local.kind === "file" && folder.decideCopy(local.stat, file) === "copied") return;
+      const isCopied = local.kind === "file" && folder.decideCopy(local.stat, file) === "copied";
+      const copy = isCopied ? heldAs(local.stat, file.rel, file.size) : null;
+      if (copy !== null) held.push(copy);
+      else notHeld.add(file.rel);
+      if (isCopied) return;
       needed.push(file);
       if (local.kind === "missing" && file.size <= ARCHIVE_FILE_MAX_BYTES) missing.push(file);
     });
+    isCompared = true;
     finished("compare");
-    await pullInArchives(folder, input, session, missing, inArchives, noted.oneByOne).catch(
-      (cause: unknown) => {
+    await pullInArchives(folder, input, session, missing, inArchives, noted.oneByOne)
+      .catch((cause: unknown) => {
         if (session.stopReason() !== null) throw cause;
         noteName(noted.oneByOne, `archive: ${reasonOf(cause)}`);
-      },
-    );
+      })
+      .finally(() => inArchives.forEach(noteHeld));
     finished("archives");
     // The queue drains from its end: small files first, so many arrive even if a try is cut short.
     const singles = needed
@@ -883,7 +927,9 @@ async function pullFolder(
       .toSorted((a, b) => b.size - a.size);
     await drainQueue(singles, PULL_CONCURRENCY, async (file) => {
       try {
-        if (await pullFile(folder, input.target, input.homeDir, session, file, noted)) pulled += 1;
+        const one = await pullFile(folder, input.target, input.homeDir, session, file, noted);
+        if (one.wrote) pulled += 1;
+        if (one.held !== null) noteHeld(one.held);
       } catch (cause) {
         const stop = session.stopReason();
         if (stop !== null) throw new Error(stop, { cause });
@@ -964,9 +1010,9 @@ export async function pullLinkedArtifacts(
         );
         if (!stat.exists || stat.type !== "file") continue;
         const file = { rel, size: stat.size ?? 0, mtimeMs: stat.mtimeMs ?? null };
-        if (await pullFile(ARTIFACTS_FOLDER, input.target, input.homeDir, session, file, noted)) {
-          noteName(noted.pulled, rel);
-        }
+        const { target, homeDir } = input;
+        const one = await pullFile(ARTIFACTS_FOLDER, target, homeDir, session, file, noted);
+        if (one.wrote) noteName(noted.pulled, rel);
         break;
       }
     } catch (cause) {
@@ -975,6 +1021,12 @@ export async function pullLinkedArtifacts(
   }
   return noted;
 }
+
+/**
+ * The disk a box starts on. `checked`: it has not run since all its files were seen on mserv.
+ * `unchecked`: it may hold work mserv lacks, which a bundle must not overwrite.
+ */
+export type BootstrapDisk = "new" | "checked" | "unchecked";
 
 /** What of mserv's files may go to a box, and what may not because the box has something else there. */
 interface FilesForBox {
@@ -1017,6 +1069,9 @@ async function filesForBox(
   return { files: wanted, taken };
 }
 
+const isMissingOnBox = (_: HomeFileEntry, onBox: RemoteFile | undefined): boolean =>
+  onBox === undefined;
+
 const isMissingOrOlderOnBox = (file: HomeFileEntry, onBox: RemoteFile | undefined): boolean =>
   onBox === undefined || (onBox.mtimeMs !== null && isNewerOnMserv(file, onBox.mtimeMs));
 
@@ -1055,12 +1110,13 @@ exit $code`;
 
 /**
  * Sends `~/private` files to the box as one streamed archive: only those the box lacks, or has an
- * older version of.
+ * older version of. On a disk nobody compared with mserv its own version stays, whatever its time.
  */
 export async function restorePrivateFiles(input: {
   readonly target: SessionBoxTarget;
   readonly homeDir: string;
   readonly files: ReadonlyArray<HomeFileEntry>;
+  readonly disk: BootstrapDisk;
   /** Told right before and after files appear on the box, also when only some of them did. */
   readonly onPlacing?: (rels: ReadonlyArray<string>, when: "before" | "after") => Promise<void>;
   readonly signal?: AbortSignal | undefined;
@@ -1075,7 +1131,7 @@ export async function restorePrivateFiles(input: {
     input.target,
     session,
     input.files,
-    isMissingOrOlderOnBox,
+    input.disk === "unchecked" ? isMissingOnBox : isMissingOrOlderOnBox,
   );
   const needed: Array<HomeFileEntry> = [];
   const seen = new Map<string, LocalDir>();
@@ -1091,7 +1147,7 @@ export async function restorePrivateFiles(input: {
   // The archive and the unpacked files sit on the box's disk together for a moment.
   let roomBytes = (await boxRoomBytes(input.target)) / 2;
   const sending: Array<string> = [];
-  for (const file of needed.toSorted((a, b) => a.size - b.size)) {
+  for (const file of needed.toSorted(smallestFirst)) {
     roomBytes -= file.size;
     if (roomBytes < 0) break;
     sending.push(file.rel);
@@ -1153,7 +1209,7 @@ export async function restorePrivateFiles(input: {
 export async function artifactsToUnpack(input: {
   readonly target: SessionBoxTarget;
   readonly files: ReadonlyArray<HomeFileEntry>;
-  readonly disk: "checked" | "unchecked";
+  readonly disk: Exclude<BootstrapDisk, "new">;
   readonly signal?: AbortSignal | undefined;
 }): Promise<FilesForBox> {
   const session = makeCopySession({
@@ -1224,9 +1280,9 @@ export async function restoreArtifactFiles(input: {
     target,
     session,
     input.files,
-    (_, onBox) => onBox === undefined,
+    isMissingOnBox,
   );
-  const missing = files.toSorted((a, b) => a.size - b.size || a.rel.localeCompare(b.rel));
+  const missing = files.toSorted((a, b) => smallestFirst(a, b) || a.rel.localeCompare(b.rel));
   const failed = noNames();
   let sent = 0;
   let sentBytes = 0;

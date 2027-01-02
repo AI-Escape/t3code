@@ -309,6 +309,9 @@ function buildManagerLayer(
   }).pipe(Layer.provideMerge(storeLayer));
 }
 
+const homeListPath = (f: ReturnType<typeof makeFixture>, boxId: string) =>
+  NodePath.join(f.homeDir, ".cache/t4-session-boxes/home-files", `${boxId}.json.gz`);
+
 /** Repeats `check` until it is true, for work the manager does in the background with real I/O. */
 const eventually = <E, R>(check: Effect.Effect<boolean, E, R>) =>
   check.pipe(
@@ -1015,10 +1018,12 @@ describe("t4 Session Box config, lifecycle, sync, ports & fail-closed reaper", (
           const okSnapPath = (yield* store.getByBoxId("box-ok"))?.snapshotPath;
           expect(okSnapPath).not.toBeNull();
           expect(NodeFS.existsSync(okSnapPath!)).toBe(true);
+          expect(NodeFS.existsSync(homeListPath(f, "box-ok"))).toBe(true);
           const nowMs = yield* Clock.currentTimeMillis;
           const r3 = yield* mgr.reap({ nowMs: nowMs + 31 * 24 * 3_600_000 });
           expect(r3.prunedSnapshots).toBe(1);
           expect(NodeFS.existsSync(okSnapPath!)).toBe(false);
+          expect(NodeFS.existsSync(homeListPath(f, "box-ok"))).toBe(false);
         }).pipe(Effect.provide(layer));
       }),
   );
@@ -8538,7 +8543,10 @@ if (op === "launch") {
               snapshotPath: safeSnapPath,
               snapshotSha256: safeSnapSha,
               snapshotCreatedAt: nowT,
-              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
+              sessionMetadataJson: JSON.stringify({
+                homeFoldersCopied: true,
+                homeFilesListed: true,
+              }),
               lastActiveAt: nowT,
               createdAt: nowT,
               updatedAt: nowT,
@@ -9494,7 +9502,10 @@ if (id === "i-camel") {
               snapshotPath: safeWakeSnap.snapshotPath,
               snapshotSha256: safeWakeSnap.snapshotSha256,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
+              sessionMetadataJson: JSON.stringify({
+                homeFoldersCopied: true,
+                homeFilesListed: true,
+              }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -9590,7 +9601,10 @@ if (id === "i-camel") {
               snapshotPath: safeReapSnap.snapshotPath,
               snapshotSha256: safeReapSnap.snapshotSha256,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
+              sessionMetadataJson: JSON.stringify({
+                homeFoldersCopied: true,
+                homeFilesListed: true,
+              }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -11484,7 +11498,10 @@ if (id === "i-camel") {
               snapshotPath: snapFile,
               snapshotSha256: snapSha,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
+              sessionMetadataJson: JSON.stringify({
+                homeFoldersCopied: true,
+                homeFilesListed: true,
+              }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -11584,7 +11601,10 @@ if (id === "i-camel") {
               snapshotPath: snapFile,
               snapshotSha256: snapSha,
               snapshotCreatedAt: nowIso,
-              sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
+              sessionMetadataJson: JSON.stringify({
+                homeFoldersCopied: true,
+                homeFilesListed: true,
+              }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -13600,16 +13620,23 @@ if (id === "i-camel") {
       }),
   );
 
-  it.effect.each([
-    "idle stop of a spot box",
-    "hibernate",
-    "terminate",
-    "sweep of stopped boxes",
-    "wake of a retired spot box",
-    "spot reclaim",
-  ] as const)(
-    "keeps the disk while mserv lacks a large ~/artifacts file, and lets it go once it is copied: %s (AI-819)",
-    (path) =>
+  it.effect.each(
+    (
+      [
+        "idle stop of a spot box",
+        "hibernate",
+        "terminate",
+        "sweep of stopped boxes",
+        "wake of a retired spot box",
+        "spot reclaim",
+      ] as const
+    ).flatMap((path) => [
+      [path, "a large ~/artifacts file is not on mserv"] as const,
+      [path, "the list of its files is not saved"] as const,
+    ]),
+  )(
+    "keeps the disk while it is needed, and lets it go afterwards: %s, %s (AI-819, AI-944)",
+    ([path, need]) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(BASE_TIME_MS);
         const f = yield* Effect.acquireRelease(
@@ -13636,7 +13663,13 @@ if (id === "i-camel") {
         agent.syncArtifacts(f.homeDir);
         const mservArtifacts = NodePath.join(f.homeDir, "artifacts");
         NodeFS.rmSync(NodePath.join(mservArtifacts, "AI-819/api-token.json"), { force: true });
-        agent.state.failFsReadPaths.add("/home/max/artifacts/AI-819/walkthrough.mp4");
+        const lists = NodePath.dirname(homeListPath(f, boxId));
+        if (need === "the list of its files is not saved") {
+          NodeFS.mkdirSync(NodePath.dirname(lists), { recursive: true });
+          NodeFS.writeFileSync(lists, "no folder");
+        } else {
+          agent.state.failFsReadPaths.add("/home/max/artifacts/AI-819/walkthrough.mp4");
+        }
         agent.state.failFsReadPaths.add("/home/max/artifacts/AI-819/api-token.json");
 
         let described: T4SessionBoxManager.AwsDescribeResult = {
@@ -13703,6 +13736,9 @@ if (id === "i-camel") {
               sessionMetadataJson: JSON.stringify({
                 privateCopyVerified: true,
                 needsOnDemandMigration: path === "idle stop of a spot box",
+                // As a box that stopped before there were lists.
+                homeFoldersCopied:
+                  startsStopped.includes(path) && need === "the list of its files is not saved",
               }),
               lastActiveAt: nowIso,
               createdAt: nowIso,
@@ -13715,6 +13751,7 @@ if (id === "i-camel") {
           expect((yield* store.getByBoxId(boxId))?.instanceId).toBe("i-819");
 
           agent.state.failFsReadPaths.delete("/home/max/artifacts/AI-819/walkthrough.mp4");
+          if (need === "the list of its files is not saved") NodeFS.rmSync(lists);
           if (!startsStopped.includes(path)) {
             yield* store.updateBox(boxId, {
               state: "running",
@@ -15793,7 +15830,7 @@ if (id === "i-camel") {
       snapshotPath,
       snapshotSha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
       snapshotCreatedAt: now,
-      sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
+      sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true, homeFilesListed: true }),
       lastActiveAt: now,
       createdAt: now,
       updatedAt: now,
@@ -16034,5 +16071,339 @@ if (id === "i-camel") {
         expect(read).toHaveLength(2);
       }).pipe(Effect.provide(buildManagerLayer(f)));
     }),
+  );
+
+  const homeFolders = ["private", "artifacts"] as const;
+  const inBoth = (files: Record<string, string>) => ({ private: files, artifacts: files });
+
+  /** A running box of a session, and what happens to its disk. Writes go to both home folders. */
+  const startHomeBox = Effect.fnUntraced(function* (
+    f: ReturnType<typeof makeFixture>,
+    boxId: string,
+    row: Partial<T4SessionBoxStore.T4SessionBoxRow> = {},
+  ) {
+    const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+    const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+    const fsRoot = NodePath.join(f.tmp, boxId);
+    const agent = yield* Effect.acquireRelease(
+      Effect.promise(() =>
+        startMockSessionAgent({ boxId, client: "usa-rs", publicKey: f.pair.publicKey, fsRoot }),
+      ),
+      (started) => Effect.promise(() => started.close()),
+    );
+    f.agentByBoxId.set(boxId, agent);
+    const now = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+    yield* store.upsertBox(
+      makeBoxRow({
+        boxId,
+        threadId: `t-${boxId}`,
+        worktreePath: `/t3/worktrees/${boxId}`,
+        pricingMode: "on-demand",
+        state: "hibernated",
+        lastActiveAt: now,
+        createdAt: now,
+        updatedAt: now,
+        ...row,
+      }),
+    );
+    const wake = mgr.ensureBoxReady(boxId);
+    yield* wake;
+    const onBox = (folder: string) => NodePath.join(fsRoot, "home/max", folder);
+    const startOnNewDisk = Effect.gen(function* () {
+      NodeFS.rmSync(NodePath.join(fsRoot, "home"), { recursive: true, force: true });
+      agent.simulateReboot();
+      yield* wake;
+    });
+    return {
+      agent,
+      wake,
+      stop: mgr
+        .stopBox(boxId)
+        .pipe(Effect.tap((stopped) => Effect.sync(() => expect(stopped).toEqual({ ok: true })))),
+      /** T3 deletes the disk as it always does, after it compared it with mserv. */
+      replaceDisk: mgr.hibernateBox(boxId).pipe(
+        Effect.tap((done) => Effect.sync(() => expect(done).toEqual({ ok: true }))),
+        Effect.andThen(startOnNewDisk),
+      ),
+      /** The machine is gone before T3 could look at its disk again. */
+      loseDisk: store
+        .updateBox(boxId, { state: "hibernated", instanceId: null, updatedAt: now })
+        .pipe(Effect.andThen(startOnNewDisk)),
+      /** T3 has sent all that had to follow the start. Until then its archive comes and goes. */
+      hasRest: eventually(
+        store
+          .getByBoxId(boxId)
+          .pipe(
+            Effect.map(
+              (box) =>
+                box?.sessionMetadataJson?.includes('"artifactsRestorePending":true') !== true,
+            ),
+          ),
+      ),
+      write: (rel: string, text: string, minutesLater = 0) => {
+        const mtimeMs = BASE_TIME_MS + minutesLater * 60_000;
+        agent.writePrivateFile(rel, text, { mtimeMs });
+        agent.writeArtifactFile(rel, text, { mtimeMs });
+      },
+      remove: (rel: string) => {
+        for (const folder of homeFolders) NodeFS.rmSync(NodePath.join(onBox(folder), rel));
+      },
+      /** What the box does every ten seconds with a changed file. */
+      send: (rel: string, minutesLater: number) =>
+        sendFiles(
+          mgr,
+          boxId,
+          homeFolders.map((folder) =>
+            boxFile(
+              folder,
+              rel,
+              NodeFS.readFileSync(NodePath.join(onBox(folder), rel), "utf8"),
+              folder === "private" ? { mtimeMs: BASE_TIME_MS + minutesLater * 60_000 } : {},
+            ),
+          ),
+        ),
+      files: () => {
+        const read = (folder: string) =>
+          Object.fromEntries(
+            (NodeFS.existsSync(onBox(folder))
+              ? NodeFS.readdirSync(onBox(folder), { recursive: true, withFileTypes: true })
+              : []
+            )
+              .filter((entry) => entry.isFile())
+              .map((entry) => NodePath.join(entry.parentPath, entry.name))
+              .map((path) => [
+                NodePath.relative(onBox(folder), path),
+                NodeFS.readFileSync(path, "utf8"),
+              ]),
+          );
+        return { private: read("private"), artifacts: read("artifacts") };
+      },
+    };
+  });
+  const withHomeBoxes = <A, E, R>(
+    test: (f: ReturnType<typeof makeFixture>) => Effect.Effect<A, E, R>,
+    options: Parameters<typeof buildManagerLayer>[1] = {},
+  ) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* makeFixtureScoped;
+      yield* test(f).pipe(
+        Effect.provide(
+          buildManagerLayer(f, { healthPollIntervalMs: 10, homePullBackoffMs: 0, ...options }),
+        ),
+      );
+    });
+
+  it.effect(
+    "gives a new disk every file its session had, in any folder, and no other session's (AI-944)",
+    () =>
+      withHomeBoxes((f) =>
+        Effect.gen(function* () {
+          const one = yield* startHomeBox(f, "box-one");
+          const two = yield* startHomeBox(f, "box-two");
+          one.write("az-review/one.txt", "one");
+          one.write("az-review/both.txt", "one's text");
+          one.write("notes.txt", "in the root");
+          one.write("USA-1/other.txt", "an issue that is not linked");
+          yield* one.stop;
+          two.write("az-review/two.txt", "two");
+          two.write("az-review/both.txt", "two's", 60);
+          yield* two.replaceDisk;
+          yield* one.replaceDisk;
+
+          expect(one.files()).toEqual(
+            inBoth({
+              "az-review/one.txt": "one",
+              "notes.txt": "in the root",
+              "USA-1/other.txt": "an issue that is not linked",
+            }),
+          );
+          expect(two.files()).toEqual(
+            inBoth({ "az-review/two.txt": "two", "az-review/both.txt": "two's" }),
+          );
+        }),
+      ),
+  );
+
+  it.effect(
+    "sends a list over the start bundle after the start, carries on at the next one, and asks a disk that has it all for nothing (AI-944)",
+    () =>
+      withHomeBoxes(
+        (f) =>
+          Effect.gen(function* () {
+            const box = yield* startHomeBox(f, "box-large");
+            box.write("plain/keep.txt", "keep");
+            box.write("plain/gone.txt", "gone");
+            yield* box.stop;
+            yield* box.wake;
+            box.remove("plain/gone.txt");
+
+            box.agent.state.fsWriteErrorStatus = 500;
+            yield* box.replaceDisk;
+            const bundles = box.agent.state.bootstraps.at(-1);
+            expect([bundles?.privateBundleB64, bundles?.artifactsBundleB64]).toEqual([
+              undefined,
+              undefined,
+            ]);
+            expect(box.files()).toEqual(inBoth({}));
+            yield* box.stop;
+
+            box.agent.state.fsWriteErrorStatus = null;
+            const kept = inBoth({ "plain/keep.txt": "keep" });
+            yield* box.wake;
+            yield* box.hasRest;
+            expect(box.files()).toEqual(kept);
+            yield* box.stop;
+
+            const { fsListCalls, fsStatCalls, fsWriteCalls, spawns } = box.agent.state;
+            for (const calls of [fsListCalls, fsStatCalls, fsWriteCalls, spawns]) calls.length = 0;
+            yield* box.wake;
+            expect([fsListCalls, fsStatCalls, fsWriteCalls, spawns]).toEqual([[], [], [], []]);
+
+            // The thread waits 45 seconds for ~/private and then starts without the rest.
+            const mayUnpack = NodePath.join(f.tmp, "may-unpack");
+            box.agent.state.beforeCommand = (command, args) =>
+              command === "sh" && args[1]?.includes("rsync")
+                ? [
+                    "bash",
+                    "-c",
+                    `until [ -e '${mayUnpack}' ]; do sleep 0.02; done; exec sh "$@"`,
+                    "bash",
+                    ...args,
+                  ]
+                : undefined;
+            const starting = yield* Effect.forkChild(box.replaceDisk);
+            yield* eventually(Effect.sync(() => spawns.some(({ command }) => command === "sh")));
+            yield* TestClock.adjust("45 seconds");
+            yield* Fiber.join(starting);
+            expect(Object.keys(box.files().private)).not.toContain("plain/keep.txt");
+            NodeFS.writeFileSync(mayUnpack, "");
+            yield* box.hasRest;
+            expect(box.files()).toEqual(kept);
+          }),
+        { maxPrivateBundleBytes: 1, maxArtifactsBundleBytes: 1 },
+      ),
+  );
+
+  it.effect(
+    "gives a session's next box what its last one had, until that box has a list of its own (AI-944)",
+    () =>
+      withHomeBoxes((f) =>
+        Effect.gen(function* () {
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const first = yield* startHomeBox(f, "box-first", { threadId: "t-again" });
+          first.write("plain/a.txt", "a");
+          first.write("plain/b.txt", "b");
+          expect(yield* mgr.terminateBox("box-first")).toEqual({ ok: true });
+
+          const second = yield* startHomeBox(f, "box-second", { threadId: "t-again" });
+          expect(second.files()).toEqual(inBoth({ "plain/a.txt": "a", "plain/b.txt": "b" }));
+          yield* second.stop;
+          yield* second.wake;
+          second.remove("plain/b.txt");
+          yield* second.replaceDisk;
+          expect(second.files()).toEqual(inBoth({ "plain/a.txt": "a" }));
+        }),
+      ),
+  );
+
+  it.effect(
+    "gives back what the session changed since its last stop when its disk is lost, and forgets nothing after a cut-off copy or a failed look (AI-944)",
+    () =>
+      withHomeBoxes((f) =>
+        Effect.gen(function* () {
+          const box = yield* startHomeBox(f, "box-lost");
+          box.write("plain/x.txt", "first");
+          yield* box.stop;
+          yield* box.wake;
+          box.write("plain/x.txt", "second text", 30);
+          box.write("plain/new.txt", "new", 30);
+          yield* box.send("plain/x.txt", 30);
+          yield* box.send("plain/new.txt", 30);
+          yield* box.loseDisk;
+          const files = inBoth({ "plain/x.txt": "second text", "plain/new.txt": "new" });
+          expect(box.files()).toEqual(files);
+
+          // Made, sent and deleted on this disk: not one of the last disk's files.
+          box.write("plain/short-lived.txt", "gone", 40);
+          yield* box.send("plain/short-lived.txt", 40);
+          box.remove("plain/short-lived.txt");
+          yield* box.replaceDisk;
+          expect(box.files()).toEqual(files);
+
+          // The box lists nothing, then lists a changed file that mserv cannot get.
+          const { state } = box.agent;
+          yield* box.stop;
+          yield* box.wake;
+          state.beforeCommand = (command) => (command === "bash" ? ["false"] : undefined);
+          for (const folder of homeFolders) state.failFsListPaths.add(`/home/max/${folder}`);
+          yield* box.stop;
+          state.beforeCommand = () => undefined;
+          state.failFsListPaths.clear();
+          yield* box.loseDisk;
+          expect(box.files()).toEqual(files);
+          box.write("plain/x.txt", "never reached mserv", 60);
+          for (const folder of homeFolders) {
+            state.failFsReadPaths.add(`/home/max/${folder}/plain/x.txt`);
+          }
+          yield* box.stop;
+          state.failFsReadPaths.clear();
+          yield* box.loseDisk;
+          expect(box.files()).toEqual(files);
+
+          // The list cannot be read while the new disk starts, so the next start sends the files.
+          yield* box.stop;
+          const list = homeListPath(f, "box-lost");
+          NodeFS.renameSync(list, `${list}.aside`);
+          NodeFS.mkdirSync(list);
+          yield* box.loseDisk;
+          expect(box.files()).toEqual(inBoth({}));
+          NodeFS.rmdirSync(list);
+          NodeFS.renameSync(`${list}.aside`, list);
+          yield* box.stop;
+          yield* box.wake;
+          yield* box.hasRest;
+          expect(box.files()).toEqual(files);
+        }),
+      ),
+  );
+
+  it.effect(
+    "looks once more at a stopped box without a list before its disk goes, and still compares it when it starts (AI-944)",
+    () =>
+      withHomeBoxes((f) =>
+        Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const box = yield* startHomeBox(f, "box-before", { branch: "fix/ai-944" });
+          box.write("plain/a.txt", "a");
+          // As a box that stopped before T3 kept lists.
+          const stopWithoutList = box.stop.pipe(
+            Effect.andThen(
+              store.updateBox("box-before", {
+                sessionMetadataJson: JSON.stringify({ homeFoldersCopied: true }),
+                updatedAt: DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS)),
+              }),
+            ),
+            Effect.andThen(Effect.sync(() => NodeFS.rmSync(homeListPath(f, "box-before")))),
+          );
+          yield* stopWithoutList;
+          const sent = NodePath.join(f.homeDir, "private/AI-944/from-parent.txt");
+          NodeFS.mkdirSync(NodePath.dirname(sent), { recursive: true });
+          NodeFS.writeFileSync(sent, "for the child");
+          yield* box.wake;
+          expect(box.files().private).toEqual({
+            "plain/a.txt": "a",
+            "AI-944/from-parent.txt": "for the child",
+          });
+
+          yield* stopWithoutList;
+          f.awsCalls.length = 0;
+          yield* box.replaceDisk;
+          expect(
+            f.awsCalls.map(({ op }) => op).filter((op) => op === "start" || op === "terminate"),
+          ).toEqual(["start", "terminate"]);
+          expect(box.files().artifacts).toEqual({ "plain/a.txt": "a" });
+        }),
+      ),
   );
 });

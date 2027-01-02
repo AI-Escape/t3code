@@ -116,6 +116,11 @@ export const isNewerOnMserv = (
 const isSameTime = (local: NodeFS.Stats, remoteMtimeMs: number): boolean =>
   Math.abs(local.mtimeMs - remoteMtimeMs) <= MTIME_TOLERANCE_MS;
 
+export const isSameVersion = (
+  local: NodeFS.Stats,
+  noted: { readonly size: number; readonly mtimeMs: number },
+): boolean => local.size === noted.size && isSameTime(local, noted.mtimeMs);
+
 export const PRIVATE_FOLDER: HomeFolder = {
   name: "private",
   isUnsafeSegment: isUnsafePrivateSegment,
@@ -125,8 +130,7 @@ export const PRIVATE_FOLDER: HomeFolder = {
   dirMode: 0o700,
   ownerOnly: true,
   decideCopy: (local, { size, mtimeMs }) =>
-    mtimeMs !== null &&
-    (isNewerOnMserv(local, mtimeMs) || (local.size === size && isSameTime(local, mtimeMs)))
+    mtimeMs !== null && (isNewerOnMserv(local, mtimeMs) || isSameVersion(local, { size, mtimeMs }))
       ? "copied"
       : "copy",
 };
@@ -356,6 +360,8 @@ type WriteHomeFileOutcome =
       readonly state: "written" | "same" | "kept" | "needed";
       readonly path: string;
       readonly size: number;
+      /** The time of mserv's copy now. Null when it has none, or a new one could not be looked at. */
+      readonly mtimeMs: number | null;
     }
   | {
       readonly ok: false;
@@ -411,6 +417,13 @@ export async function hasSameContent(
   }
 }
 
+/** For a file this turn just wrote, so that it is no other box's. */
+export const timeOf = (path: string): Promise<number | null> =>
+  NodeFS.promises.lstat(path).then(
+    (stat) => stat.mtimeMs,
+    () => null,
+  );
+
 /** Without bytes it does all but the writing: no folder is made, and the answer is `needed`. */
 export const writeHomeFile = (
   folder: HomeFolder,
@@ -453,7 +466,8 @@ export const writeHomeFile = (
             return { ok: false, kind: "write", reason: `failed tightening ${label} mode`, cause };
           }
         }
-        return { ok: true, state: "same", path: place.path, size };
+        const { mtimeMs } = place.stat;
+        return { ok: true, state: "same", path: place.path, size, mtimeMs };
       }
       if (
         opts?.keepNewer === true &&
@@ -461,18 +475,20 @@ export const writeHomeFile = (
         place.kind === "file" &&
         isNewerOnMserv(place.stat, opts.mtimeMs)
       ) {
-        return { ok: true, state: "kept", path: place.path, size: place.stat.size };
+        const { size: keptSize, mtimeMs } = place.stat;
+        return { ok: true, state: "kept", path: place.path, size: keptSize, mtimeMs };
       }
       if (bytes === null) {
         const path = place.path ?? NodePath.join(homeDir, folder.name, rel);
-        return { ok: true, state: "needed", path, size };
+        return { ok: true, state: "needed", path, size, mtimeMs: null };
       }
       if (place.path === null)
         return { ok: false, kind: "write", reason: `no folder for ${label}` };
 
       try {
         await replaceFile(place.path, bytes, finalMode, opts?.mtimeMs);
-        return { ok: true, state: "written", path: place.path, size };
+        const mtimeMs = await timeOf(place.path);
+        return { ok: true, state: "written", path: place.path, size, mtimeMs };
       } catch (cause) {
         return { ok: false, kind: "write", reason: `failed writing ${label}`, cause };
       }

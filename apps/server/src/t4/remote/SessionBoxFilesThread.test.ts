@@ -17,14 +17,15 @@ const NOW_MS = Date.parse("2026-12-29T12:00:00.000Z");
 const signal = new AbortController().signal;
 
 /** A file thread with its port open, on a home folder of its own. */
-async function startThread(options: Omit<SessionBoxFilesOptions, "homeDir"> = {}) {
+async function startThread(options: Omit<SessionBoxFilesOptions, "homeDir" | "listDir"> = {}) {
   const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-box-files-thread-"));
   const homeDir = NodePath.join(tmp, "home");
+  const listDir = NodePath.join(tmp, "home-files");
   const logged: Array<string> = [];
   const asked: Array<string> = [];
   let refusal: TokenRefusal = null;
   let onLog = (_message: string) => {};
-  const thread = new SessionBoxFilesThread({ ...options, homeDir }, (_level, message) => {
+  const thread = new SessionBoxFilesThread({ ...options, homeDir, listDir }, (_level, message) => {
     logged.push(message);
     onLog(message);
   });
