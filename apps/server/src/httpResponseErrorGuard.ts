@@ -27,12 +27,26 @@ export function guardHttpResponseWriteErrors<T extends NodeHttp.Server>(
 const HTTP_KEEP_ALIVE_TIMEOUT_MS = 95_000;
 const HTTP_HEADERS_TIMEOUT_MS = 60_000;
 
+// t4 fork: AWS forgets a connection that carried nothing for 350 seconds on r8i and r8a
+// Session Boxes, and a tool's later answer is lost. Node's own spacing of 1 second would
+// lose it too, because T3 then drops the connection when the network is gone for 10 seconds.
+const QUIET_CONNECTION_PROBES = {
+  enable: true,
+  initialDelay: 30_000,
+  interval: 30_000,
+  count: 10,
+};
+
+// Node 26 takes these options; @types/node 24 does not declare them yet.
+type ProbedSocket = { setKeepAlive(options: typeof QUIET_CONNECTION_PROBES): unknown };
+
 export function keepIdleConnections<T extends NodeHttp.Server>(server: T): T {
   server.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS;
   // t4 fork: multi-GB attachment uploads stream over one HTTP request and can
   // exceed Node's 5-minute default requestTimeout on slower links; keep headers bounded.
   server.requestTimeout = 0;
   server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
+  server.on("connection", (socket: ProbedSocket) => socket.setKeepAlive(QUIET_CONNECTION_PROBES));
   // `close` drops only the connections idle at that moment. One that finishes
   // its responses later would hold shutdown for the whole keep-alive time.
   // `closeIdleConnections` cannot do this: it destroys a socket whose next
