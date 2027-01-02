@@ -396,7 +396,7 @@ const makeEnvHarness = (
     }),
     Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
     Layer.mock(ScheduledTasks.ScheduledTaskService)({
-      list: () => Effect.succeed({ tasks: [] } as never),
+      pendingWakes: () => Effect.succeed([]),
     }),
   );
 
@@ -788,7 +788,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
           }),
           Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
           Layer.mock(ScheduledTasks.ScheduledTaskService)({
-            list: () => Effect.succeed({ tasks: [] } as never),
+            pendingWakes: () => Effect.succeed([]),
           }),
           TestClock.layer(),
         );

@@ -129,10 +129,9 @@ export const syncDefaultModels = Effect.gen(function* () {
   const scheduled = yield* ScheduledTasks.ScheduledTaskService;
   const store = yield* T4Store.T4Store;
   const ids = new Set(yield* readDefaultIds(store));
-  if (ids.size === 0) return;
-  const { tasks } = yield* scheduled.list();
-  for (const task of tasks) {
-    if (!ids.has(task.id)) continue;
+  for (const id of ids) {
+    const task = yield* scheduled.find(ScheduledTaskId.make(id));
+    if (task === null) continue;
     const current = yield* clientDefaultModelSelection(task.projectId);
     if (current === undefined || sameModel(current, task.modelSelection)) continue;
     yield* scheduled.upsert({

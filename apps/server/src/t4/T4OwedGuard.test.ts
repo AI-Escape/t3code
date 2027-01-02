@@ -171,7 +171,7 @@ const harness = (input: {
         }),
     }),
     Layer.mock(ScheduledTasks.ScheduledTaskService)({
-      list: () => Effect.succeed({ tasks: input.scheduled ?? [] } as never),
+      pendingWakes: () => Effect.succeed((input.scheduled ?? []) as never),
     }),
     Layer.mock(T4RunWatch.T4RunWatch)({
       watches: Effect.succeed((input.runWatches ?? []) as never),
@@ -353,7 +353,6 @@ describe("T4OwedGuard (AI-558)", () => {
             scheduled: [
               {
                 threadId: "t4-target",
-                enabled: true,
                 nextRunAt: "1970-01-02T00:00:00Z",
                 title: "recheck",
               },
@@ -499,7 +498,7 @@ describe("T4OwedGuard (AI-558)", () => {
             }),
         }),
         Layer.mock(ScheduledTasks.ScheduledTaskService)({
-          list: () => Effect.succeed({ tasks: [] } as never),
+          pendingWakes: () => Effect.succeed([]),
         }),
         Layer.mock(T4RunWatch.T4RunWatch)({ watches: Effect.succeed([] as never) }),
         Layer.mock(T4ReplyWatch.T4ReplyWatch)({ watches: Effect.succeed([] as never) }),

@@ -120,22 +120,20 @@ const harness = (input: {
       watchingThreads: Effect.succeed(new Set(input.watching ? ["t4-rm"] : [])),
     }),
     Layer.mock(ScheduledTasks.ScheduledTaskService)({
-      list: () =>
+      pendingWakes: () =>
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
-          return {
-            tasks:
-              input.wakeInMs === undefined
-                ? []
-                : [
-                    {
-                      threadId: input.scheduledFor ?? "t4-rm",
-                      enabled: true,
-                      prompt: input.prompt,
-                      nextRunAt: DateTime.formatIso(DateTime.makeUnsafe(now + input.wakeInMs)),
-                    },
-                  ],
-          } as never;
+          return (
+            input.wakeInMs === undefined
+              ? []
+              : [
+                  {
+                    threadId: input.scheduledFor ?? "t4-rm",
+                    prompt: input.prompt,
+                    nextRunAt: DateTime.formatIso(DateTime.makeUnsafe(now + input.wakeInMs)),
+                  },
+                ]
+          ) as never;
         }),
     }),
     TestClock.layer(),

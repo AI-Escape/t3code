@@ -124,7 +124,7 @@ const harness = (opts: {
       facts: () => ({ isReleaseManager: true, owes: 0, owedBy: 0 }),
     }),
     Layer.mock(ScheduledTasks.ScheduledTaskService)({
-      list: () => Effect.succeed({ tasks: [] } as never),
+      pendingWakes: () => Effect.succeed([]),
     }),
     Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
     Layer.mock(T4Store.T4Store)({

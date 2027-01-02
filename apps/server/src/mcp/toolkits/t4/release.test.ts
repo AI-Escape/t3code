@@ -452,6 +452,7 @@ const layerOn = <E, R>(sql: Layer.Layer<SqlClient.SqlClient, E, R>) =>
         Layer.mock(T4RunWatch.T4RunWatch)({ watchingThreads: Effect.succeed(new Set<string>()) }),
         Layer.mock(ScheduledTasks.ScheduledTaskService)({
           list: () => Effect.succeed({ tasks: [] } as never),
+          pendingWakes: () => Effect.succeed([]),
         }),
         Layer.mock(T4ReplyWatch.T4ReplyWatch)({}),
         Layer.succeed(T4Config.T4ServerConfig, T4Config.defaultT4ServerConfig),

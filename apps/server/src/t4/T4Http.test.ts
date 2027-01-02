@@ -3167,8 +3167,9 @@ it.effect("GET /api/t4/state?scope=active sends of each list only what the overv
           }),
         pendingWakes: () =>
           Effect.succeed(
-            wakes.map(({ threadId, prompt, schedule, nextRunAt }) => ({
+            wakes.map(({ threadId, title, prompt, schedule, nextRunAt }) => ({
               threadId,
+              title,
               prompt,
               schedule,
               nextRunAt,

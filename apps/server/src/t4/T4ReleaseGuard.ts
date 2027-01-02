@@ -285,18 +285,16 @@ export const sweep = Effect.gen(function* () {
     extraThreadIds: [...extraThreadIds],
   });
   const watching = yield* runWatch.watchingThreads;
-  const { tasks } = yield* scheduled.list();
-  const upcoming = (list: typeof tasks) =>
-    list
-      .filter(
-        (task) =>
-          task.threadId &&
-          task.enabled &&
-          task.nextRunAt !== null &&
-          Date.parse(String(task.nextRunAt)) > now,
-      )
-      .map((task) => ({ threadId: task.threadId!, text: `${task.title} ${task.prompt}` }));
-  const future = upcoming(tasks);
+  const readUpcoming = scheduled
+    .pendingWakes()
+    .pipe(
+      Effect.map((wakes) =>
+        wakes
+          .filter((wake) => Date.parse(wake.nextRunAt) > now)
+          .map((wake) => ({ threadId: wake.threadId, text: `${wake.title} ${wake.prompt}` })),
+      ),
+    );
+  const future = yield* readUpcoming;
   for (const rm of managers) {
     const queue = queues.get(rm.id) ?? [];
     const reconciled = yield* T4ReleaseAlert.reconcileReleaseManager({
@@ -404,7 +402,7 @@ export const sweep = Effect.gen(function* () {
         current,
         currentBlockers,
         latest,
-        upcoming((yield* scheduled.list()).tasks),
+        yield* readUpcoming,
         yield* releaseMerges(current),
         now,
       );

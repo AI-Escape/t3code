@@ -256,6 +256,13 @@ const makeWorld = (input: {
     }),
     only(ScheduledTaskService, {
       list: () => Effect.sync(() => ({ tasks: [...tasks] }) as never),
+      pendingWakes: () =>
+        Effect.sync(
+          () =>
+            tasks.filter(
+              (task) => task.enabled && task.threadId !== null && task.nextRunAt !== null,
+            ) as never,
+        ),
     }),
     only(ThreadLaunchService, {}),
   );
