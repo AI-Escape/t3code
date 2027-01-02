@@ -573,6 +573,16 @@ const stop = (reason?: string) => (turn: StalledTurn) =>
     .pipe(Effect.orDie);
 const forceStop = ({ threads, threadId }: StalledTurn) =>
   threads.forceStopThread({ threadId }).pipe(Effect.orDie);
+/** As `t3_thread_interrupt` does without a turn's id. */
+const interrupt = (reason: string) => (turn: StalledTurn) =>
+  turn.threads
+    .interruptThread({
+      projectId: ProjectId.make("project:stall"),
+      commandId: CommandId.make("agents-interrupt"),
+      threadId: turn.threadId,
+      reason,
+    })
+    .pipe(Effect.orDie);
 const stopParent = (turn: StalledTurn) =>
   stop()({ ...turn, threadId: turn.parentId }).pipe(
     Effect.andThen(Effect.orDie(turn.worker.drain())),
@@ -1098,6 +1108,11 @@ describe("a Stop T3 accepted outlives stall recovery (AI-902)", () => {
       "a Stop once the cut turn has ended",
       { at: { "before the note": stop() } },
       { stops: [RUN_STOPPED_BY_USER_REASON], stalls: 1 },
+    ],
+    [
+      "another agent's interrupt once the cut turn has ended",
+      { at: { "before the note": interrupt(byAgent) } },
+      { stops: [byAgent], stalls: 1 },
     ],
     [
       "a Force stop once the cut turn has ended",
