@@ -104,7 +104,8 @@ export type HandedOffPr =
   | { readonly pr: number; readonly sameNumber: ReadonlyArray<ThreadPullRequestLink> };
 
 /**
- * Prefers the owner's open PRs, then its other linked ones, then whatever the message names first.
+ * Prefers the owner's open PRs, then whatever the message names first: a merged PR of the owner
+ * that the message only mentions is not what it hands over (AI-945).
  * Of PRs in several repositories, the one that comes first in the message decides the repository.
  */
 export const handedOffPr = (
@@ -128,8 +129,11 @@ export const handedOffPr = (
   const plain = prsOfHandoff(body);
   const numbers = [...new Set([...plain, ...repositories.keys()])];
   const positionOf = (pr: number) => body.search(new RegExp(`(?:#|\\bPR\\s+|/pull/)${pr}\\b`, "i"));
-  for (const pool of [links.filter(isOpenLink), links]) {
-    const named = numbers.flatMap((pr) => {
+  for (const [pool, candidates] of [
+    [links.filter(isOpenLink), numbers],
+    [links, numbers.slice(0, 1)],
+  ] as const) {
+    const named = candidates.flatMap((pr) => {
       const repository = repositories.get(pr);
       const found = pool.filter(
         (link) => link.number === pr && (repository === undefined || isIn(link, repository)),
