@@ -4,7 +4,12 @@
  * user's queued messages on hold. The Resume button of one session sends "Continue where you left
  * off." under an ordinary id: that counts as the user's word, they picked that session.
  */
-import { MessageId, type OrchestrationV2TurnItem, RunId, type ThreadId } from "@t3tools/contracts";
+import {
+  MessageId,
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
+  RunId,
+} from "@t3tools/contracts";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
@@ -62,12 +67,10 @@ export const stallNoteCutRunId = (messageId: MessageId): RunId | undefined => {
     : RunId.make(messageId.slice(note + STALL_NOTE_ID_PREFIX.length, messageId.lastIndexOf(":")));
 };
 
-/**
- * Threads the stall guard is cutting, with the turn it cuts, until the note is sent or given up. Not
- * every cut is followed by a note, so its record does not say that one is coming. Kept in memory: a
- * note this server has not sent yet is lost with it.
- */
-export const stallRestarts = new Map<ThreadId, RunId>();
+/** The run this one goes on with: one T3 restarted itself, or one the stall guard cut (AI-908). */
+export const restartedRunId = (
+  run: Pick<OrchestrationV2Run, "restartContinuationOfRunId" | "userMessageId">,
+): RunId | undefined => run.restartContinuationOfRunId ?? stallNoteCutRunId(run.userMessageId);
 
 /** Why the orchestrator refuses that note. */
 export const STALL_NOTE_STOPPED = "Somebody stopped this thread since its turn was cut.";

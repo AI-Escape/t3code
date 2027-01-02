@@ -80,17 +80,14 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
-import {
-  cancelledBeforeStart,
-  latestRestartContinuation,
-  neverStarted,
-} from "./RestartBackgroundNote.ts";
+import { cancelledBeforeStart, neverStarted } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
-import { FORCE_STOP_REASON, stallNoteCutRunId, stallRestarts } from "../t4/t4Notes.ts";
+import { FORCE_STOP_REASON, restartedRunId, stallNoteCutRunId } from "../t4/t4Notes.ts";
+import * as StallRestarts from "../t4/stallRestarts.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -1395,9 +1392,12 @@ const make = Effect.gen(function* () {
             : found;
       if (current.id === steeredIntoRunId) anchorRun = current;
       targetRunId = current.id;
-      const run = latestRestartContinuation(runs, current);
+      const { run, pending: restarts } = yield* orchestrator
+        .followRestarts(runs, current)
+        .pipe(Effect.mapError(loadError));
       const pending =
-        isTerminalRunStatus(run.status) && (yield* orchestrator.restartContinuationPending(run));
+        restarts ||
+        (isTerminalRunStatus(run.status) && (yield* orchestrator.restartContinuationPending(run)));
       const owesOutput =
         input.untilOutput === true &&
         run.status === "completed" &&
@@ -1441,28 +1441,31 @@ const make = Effect.gen(function* () {
         const runsById = new Map(all.runs.map((run) => [run.id, run]));
         const continued = new Set<RunId>();
         for (
-          let ancestor = anchorRun.restartContinuationOfRunId;
+          let ancestor = restartedRunId(anchorRun);
           ancestor !== undefined && !continued.has(ancestor);
-          ancestor = runsById.get(ancestor)?.restartContinuationOfRunId
         ) {
           continued.add(ancestor);
+          const run = runsById.get(ancestor);
+          ancestor = run === undefined ? undefined : restartedRunId(run);
         }
         for (const run of all.runs) {
           if (run.ordinal < anchorRun.ordinal && !continued.has(run.id)) dropped.add(run.id);
         }
       }
       for (const run of laterRuns) {
+        const own = messagesByRun.get(run.id) ?? [];
         // t4 fork (AI-856): a helper's automatic resume continues the run its usage limit stopped.
+        // AI-908: and the run that reads the stall guard's note continues the one it cut.
         const continues =
           run.restartContinuationOfRunId ??
           (all.thread.lineage.relationshipToParent === "subagent"
             ? run.usageLimitContinuationOfRunId
-            : undefined);
+            : undefined) ??
+          own.flatMap((message) => stallNoteCutRunId(message.id) ?? [])[0];
         if (continues !== undefined) {
           if (dropped.has(continues)) dropped.add(run.id);
           continue;
         }
-        const own = messagesByRun.get(run.id) ?? [];
         const wakes = own.flatMap((message) => {
           if (message.delegatedCompletion !== undefined) {
             return [message.delegatedCompletion.parentRunId];
@@ -1573,6 +1576,7 @@ const make = Effect.gen(function* () {
         : {}),
       ...(current.resultRun === undefined ? {} : { resultRun: current.resultRun }),
     });
+    const evaluateNow = readRuns.pipe(Effect.flatMap(evaluate));
     const initial = yield* evaluate(runs);
     if (initial.settled) return settledResult(initial);
 
@@ -1632,6 +1636,8 @@ const make = Effect.gen(function* () {
             stored.event.type !== "run.updated" ||
             stored.event.payload.id === targetRunId ||
             (input.runId === undefined && stored.event.payload.ordinal < selectedRun.ordinal) ||
+            // t4 fork (AI-908): the note of a stall restart can be in any later run.
+            stored.event.payload.ordinal > selectedRun.ordinal ||
             stored.event.payload.restartContinuationOfRunId !== undefined,
         ),
       ),
@@ -1639,7 +1645,16 @@ const make = Effect.gen(function* () {
         ? Stream.fromEffect(orchestrator.awaitRestartContinuation(initial.run))
         : Stream.empty,
     ).pipe(
-      Stream.mapEffect(() => readRuns.pipe(Effect.flatMap(evaluate))),
+      Stream.mapEffect(() =>
+        evaluateNow.pipe(
+          // A restart that is called off may write no event.
+          Effect.filterOrElse(
+            (current) => !current.pending || current.settled,
+            (current) =>
+              orchestrator.awaitRestartContinuation(current.run).pipe(Effect.andThen(evaluateNow)),
+          ),
+        ),
+      ),
       Stream.filter((current) => current.settled),
       Stream.runHead,
       Effect.timeoutOption(Duration.millis(Math.max(1, input.timeoutMs))),
@@ -1649,7 +1664,7 @@ const make = Effect.gen(function* () {
     // The run may have reached a terminal status while the timeout was
     // winning the race; the final projection read decides what actually
     // happened, so only a still-active run counts as timed out.
-    return settledResult(yield* readRuns.pipe(Effect.flatMap(evaluate)));
+    return settledResult(yield* evaluateNow);
   });
 
   const settleAfterRun: ThreadManagementServiceShape["settleAfterRun"] = Effect.fn(
@@ -2367,7 +2382,8 @@ const make = Effect.gen(function* () {
       yield* Effect.gen(function* () {
         // t4 fork (AI-902): the note that restarts its stalled turn is on its way. Read before the
         // child: once it is not, the note is among the child's turns or never comes.
-        let shouldStop = activeChildThreadIds.has(threadId) || stallRestarts.has(threadId);
+        let shouldStop =
+          activeChildThreadIds.has(threadId) || StallRestarts.comingIn(threadId) !== undefined;
         let hasAppOwnedChildren = true;
         if (!shouldStop) {
           const child = yield* orchestrator.getThreadRecords(

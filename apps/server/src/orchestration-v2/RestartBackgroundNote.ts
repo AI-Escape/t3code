@@ -20,6 +20,8 @@ import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2Pe
 import * as DateTime from "effect/DateTime";
 import { latestRootProviderFailure, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 
+import { stallNoteCutRunId } from "../t4/t4Notes.ts";
+
 type Work = OrchestrationV2RestartCancelledBackgroundWork;
 type Attempt = Pick<OrchestrationV2RunAttempt, "id" | "runId">;
 
@@ -428,7 +430,10 @@ export function cancelledBeforeStart(
   return run.status === "cancelled" && neverStarted(run);
 }
 
-/** A follow-up task's runs: those tagged with it, and the untagged wakes for subagents they started. */
+/**
+ * A follow-up task's runs: those tagged with it, and the untagged wakes for subagents they started.
+ * t4 fork (AI-908): and the restart of such a wake the stall guard cut.
+ */
 export function delegatedTaskRuns(
   projection: {
     readonly runs: ReadonlyArray<OrchestrationV2Run>;
@@ -446,6 +451,13 @@ export function delegatedTaskRuns(
   );
   for (let grew = owned.size > 0; grew;) {
     grew = false;
+    for (const run of projection.runs) {
+      const cutRunId = stallNoteCutRunId(run.userMessageId);
+      if (cutRunId === undefined || !owned.has(cutRunId)) continue;
+      if (!untagged.has(run.id) || owned.has(run.id)) continue;
+      owned.add(run.id);
+      grew = true;
+    }
     for (const { runId, delegatedCompletion } of projection.messages) {
       if (
         runId === null ||

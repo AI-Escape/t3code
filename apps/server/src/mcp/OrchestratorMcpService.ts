@@ -175,6 +175,8 @@ import * as T4Facts from "../t4/T4Facts.ts";
 // t4 fork: agents delegate only on models the user chose.
 import * as T4ModelPolicy from "../t4/T4ModelPolicy.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import * as StallRestarts from "../t4/stallRestarts.ts";
+import { restartedRunId } from "../t4/t4Notes.ts";
 
 /**
  * t4 fork (AI-163): what a wait on a top-level thread says when it runs out. Upstream's tool
@@ -937,7 +939,8 @@ function latestTerminalResultRun(
     let id = runId;
     while (id !== undefined && !supersededRunIds.has(id)) {
       supersededRunIds.add(id);
-      id = runsById.get(id)?.restartContinuationOfRunId;
+      const run = runsById.get(id);
+      id = run === undefined ? undefined : restartedRunId(run);
     }
   };
   supersede(awaitingContinuationRun?.id);
@@ -946,7 +949,7 @@ function latestTerminalResultRun(
       !ThreadManagementService.isTerminalRunStatus(run.status) ||
       (run.status !== "rolled_back" && run.startedAt !== null)
     )
-      supersede(run.restartContinuationOfRunId);
+      supersede(restartedRunId(run));
   }
   return projection.runs
     .filter(
@@ -3906,6 +3909,8 @@ const make = Effect.gen(function* () {
       if (
         current.workState !== "waiting_for_children" &&
         ThreadManagementService.latestActiveRun(child) === undefined &&
+        // t4 fork (AI-908): no turn runs between the stall guard's cut and its restart either.
+        !(stopped !== null && StallRestarts.isComing(stopped)) &&
         !child.runs.some(
           (run) =>
             run.status === "queued" &&
@@ -4663,7 +4668,8 @@ const make = Effect.gen(function* () {
             operation: "thread-interrupt",
           }),
           threadId: input.threadId,
-          ...(input.runId === undefined ? {} : { runId: input.runId }),
+          // t4 fork (AI-908): a restarted turn is stopped where it goes on, as a wait finds it there.
+          ...(input.runId === undefined ? {} : { runId: input.runId, followRestart: true }),
           reason: agentStopReason(input.reason),
         })
         .pipe(
