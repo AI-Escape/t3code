@@ -1,5 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
+import type * as NodeWorkerThreads from "node:worker_threads";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -189,6 +190,23 @@ it.layer(layer)("antigravitySessionBelongsToOtherWorkspace", (it) => {
     }),
   );
 });
+
+it.effect("a session counts as unrecorded when the thread dies while it reads (AI-967)", () =>
+  Effect.gen(function* () {
+    const fixture = yield* makeNativeSessionFixture({ workspacePaths: ["/recorded"] });
+    const belongsElsewhere = antigravitySessionBelongsToOtherWorkspace({
+      profileDirectory: fixture.profileDirectory,
+      sessionId: fixture.sessionId,
+      cwd: "/other",
+    });
+    process.once("worker", (thread: NodeWorkerThreads.Worker) => {
+      // Its first answer says that the database is open.
+      thread.once("message", () => void thread.terminate());
+    });
+    expect(yield* belongsElsewhere).toBe(false);
+    expect(yield* belongsElsewhere).toBe(true);
+  }).pipe(Effect.provide(layer)),
+);
 
 it.layer(NodeServices.layer)("retireAntigravityRuntimeTempDirs", (it) => {
   it.effect("moves leftovers aside at once and deletes them, plus older retirees, later", () =>

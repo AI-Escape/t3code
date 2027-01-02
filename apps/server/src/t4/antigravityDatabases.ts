@@ -101,7 +101,13 @@ const startThread = () => {
           }
         },
       }),
-      close: () => ask(database, { type: "close" }) as Promise<void>,
+      // A thread that died closed it too. Readers close in a `finally`, where an error would
+      // replace what they answer when a database cannot be read.
+      close: () =>
+        ask(database, { type: "close" }).then(
+          () => undefined,
+          () => undefined,
+        ),
     };
   };
   return { open, hasStopped: () => stopped !== null, terminate: () => worker.terminate() };
