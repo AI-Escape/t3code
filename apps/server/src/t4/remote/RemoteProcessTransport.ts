@@ -389,8 +389,7 @@ export interface RemoteFsReadResult {
 
 export type RemoteAntigravityProbePath =
   | { readonly kind: "readdir"; readonly rel: ReadonlyArray<string> }
-  | { readonly kind: "readFile"; readonly rel: ReadonlyArray<string>; readonly tailBytes?: number }
-  | { readonly kind: "stat"; readonly rel: ReadonlyArray<string> };
+  | { readonly kind: "readFile"; readonly rel: ReadonlyArray<string>; readonly tailBytes?: number };
 
 export interface RemoteAntigravityProbeResultItem {
   readonly ok: boolean;

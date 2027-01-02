@@ -59,13 +59,14 @@
       "entry": [
         "src/bin.ts!",
         "src/claude-history-worker.ts!",
-        // t4 fork (AI-823): packed on its own, for Session Boxes.
+        // t4 fork (AI-823, AI-953): packed on their own, for Session Boxes.
         "src/t4/remote/session-box-checkpoint-worker.ts!",
+        "src/t4/remote/session-box-antigravity-worker.ts!",
         // t4 fork (AI-827): started as a thread by path.
         "src/t4/usage-store-worker.ts!",
         // t4 fork (AI-923): the same.
         "src/t4/remote/session-box-files-worker.ts!",
-        "scripts/checkpoint-worker-pack.ts",
+        "scripts/session-box-worker-pack.ts",
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",
         "scripts/probe-claude-fork-local-rollback-replay.ts",

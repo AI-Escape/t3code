@@ -73,7 +73,9 @@ import * as EventStore from "../EventStore.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
+import { answerAntigravityHelperQuestion } from "../../t4/remote/sessionBoxAntigravityQuestions.ts";
 import { sessionBoxOnThisDisk } from "../../t4/remote/SessionBoxMockAgent.testkit.ts";
+import { loadSessionBoxWorker } from "../../t4/remote/sessionBoxWorker.ts";
 import * as T4SessionBoxManager from "../../t4/remote/T4SessionBoxManager.ts";
 import {
   type AntigravityAdapterOptions,
@@ -513,6 +515,24 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     pollParkedSubagents: Effect.andThen(parkedPollerAsleep.await, TestClock.adjust("3 seconds")),
     continuation: { createdBy: "agent" as const, creationSource: "provider" as const },
   };
+});
+
+/** A Session Box whose helper questions are answered in this process, in step with the test clock. */
+const sessionBoxAnsweringHere = (): T4SessionBoxManager.T4SessionBoxManager["Service"] => ({
+  ...sessionBoxOnThisDisk().manager,
+  runCommand: (_box, input) =>
+    answerAntigravityHelperQuestion(String(input.stdin)).pipe(
+      Effect.orDie,
+      Effect.map((stdout) => ({
+        code: 0,
+        signal: null,
+        stdout,
+        stderr: "",
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        timedOut: false,
+      })),
+    ),
 });
 
 /** Opens an Antigravity harness whose first prompt emits a running command or detached child. */
@@ -2622,10 +2642,15 @@ describe("AntigravityAdapter work after the prompt ends", () => {
   });
 
   it.effect.each([
-    { reports: "after the prompt ends", duringPrompt: false },
-    { reports: "while the prompt runs", duringPrompt: true },
-  ])("keeps a detached subagent running until it reports $reports", ({ duringPrompt }) =>
+    { reports: "after the prompt ends", duringPrompt: false, where: "on this machine" },
+    { reports: "while the prompt runs", duringPrompt: true, where: "on this machine" },
+    { reports: "after the prompt ends", duringPrompt: false, where: "on a Session Box" },
+    { reports: "while the prompt runs", duringPrompt: true, where: "on a Session Box" },
+  ])("keeps a detached subagent running until it reports $reports $where", (testCase) =>
     Effect.gen(function* () {
+      const { duringPrompt } = testCase;
+      const onBox = testCase.where === "on a Session Box";
+      if (onBox) yield* Effect.promise(() => loadSessionBoxWorker("antigravity"));
       const profile = yield* makeAgyProfile("t3-ag-kids-");
       yield* profile.seedSubagent("child-1");
       const report = profile.writeJson(SESSION_ID, "messages", "report.json", {
@@ -2635,7 +2660,11 @@ describe("AntigravityAdapter work after the prompt ends", () => {
 
       const agy = yield* openRunningCommand(
         {},
-        { profileDirectory: profile.dir, detachedChild: true },
+        {
+          profileDirectory: profile.dir,
+          detachedChild: true,
+          ...(onBox ? { sessionBoxes: sessionBoxAnsweringHere() } : {}),
+        },
       );
       const turn = yield* agy.thread.startTurn("research");
       yield* agy.awaitPromptSettled();
@@ -2643,6 +2672,8 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       if (!duringPrompt) {
         yield* TestClock.adjust("10 minutes");
         yield* report;
+        // A Session Box's "still works" is reused for at most this long.
+        if (onBox) yield* TestClock.adjust("14 seconds");
         yield* agy.send(u.msg("The researcher found it."));
         yield* agy.send(AGY_USAGE);
         yield* TestClock.adjust("3 seconds");

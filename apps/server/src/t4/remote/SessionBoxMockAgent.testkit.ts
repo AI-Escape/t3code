@@ -45,19 +45,16 @@ const answerAntigravityProbe = (
     if (item.kind === "readdir") {
       return { ok: true, entries: NodeFS.readdirSync(full) };
     }
-    if (item.kind === "readFile") {
-      const rawBytes = NodeFS.readFileSync(full);
-      const tail = item.tailBytes ?? rawBytes.byteLength;
-      const sliced =
-        rawBytes.byteLength > tail ? rawBytes.subarray(rawBytes.byteLength - tail) : rawBytes;
-      return {
-        ok: true,
-        content: sliced.toString("utf8"),
-        size: rawBytes.byteLength,
-        truncated: rawBytes.byteLength > tail,
-      };
-    }
-    return { ok: true, exists: true };
+    const rawBytes = NodeFS.readFileSync(full);
+    const tail = item.tailBytes ?? rawBytes.byteLength;
+    const sliced =
+      rawBytes.byteLength > tail ? rawBytes.subarray(rawBytes.byteLength - tail) : rawBytes;
+    return {
+      ok: true,
+      content: sliced.toString("utf8"),
+      size: rawBytes.byteLength,
+      truncated: rawBytes.byteLength > tail,
+    };
   });
 
 /** A running box that every thread is on and whose disk is this one, for Antigravity's files. */
@@ -91,7 +88,13 @@ export const sessionBoxOnThisDisk = () => {
   };
   const service: Pick<
     T4SessionBoxManager.T4SessionBoxManager["Service"],
-    "getBoxForThread" | "getBoxForPath" | "getBoxById" | "setSessionMetadata" | "antigravityProbe"
+    | "getBoxForThread"
+    | "getBoxForPath"
+    | "getBoxById"
+    | "setSessionMetadata"
+    | "antigravityProbe"
+    | "runCommand"
+    | "fsWrite"
   > = {
     getBoxForThread: () => Effect.succeed(box),
     getBoxForPath: () => Effect.succeed(box),
@@ -99,6 +102,31 @@ export const sessionBoxOnThisDisk = () => {
     setSessionMetadata: () => Effect.void,
     antigravityProbe: (_box, { profileDirectory, paths }) =>
       Effect.sync(() => answerAntigravityProbe(profileDirectory, paths)),
+    runCommand: (_box, input) =>
+      Effect.sync(() => {
+        const { status, signal, stdout, stderr } = NodeChildProcess.spawnSync(
+          input.command,
+          input.args,
+          { cwd: input.cwd, input: input.stdin, encoding: "utf8" },
+        );
+        return {
+          code: status,
+          signal,
+          stdout,
+          stderr,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: false,
+        };
+      }),
+    fsWrite: (_box, { path, content, mode }) =>
+      Effect.sync(() => {
+        // Another test may be running the same file.
+        const made = `${path}.${NodeCrypto.randomUUID()}`;
+        NodeFS.writeFileSync(made, content, { mode });
+        NodeFS.renameSync(made, path);
+        return { ok: true, size: Buffer.byteLength(content) };
+      }),
   };
   return { box, manager: service as T4SessionBoxManager.T4SessionBoxManager["Service"] };
 };
