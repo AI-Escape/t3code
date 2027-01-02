@@ -9,7 +9,7 @@ t3="$HOME/.t3"
 # The tools that the tests and the code they run call, as on CI's runner (AI-925).
 # Git must be 2.48 or newer, which Debian 13 has in its backports. The name
 # follows the recipe, so a changed tool or pnpm version builds a new image. t4's
-# cleanup removes one that nobody used for days; the next run builds it again.
+# cleanup removes an image after three days; the next run builds it again.
 pnpm="$(sed -nE 's/.*"packageManager": "(pnpm@[^"+]+).*/\1/p' "$checkout/package.json")"
 recipe="FROM node:26-trixie
 RUN curl -fsSLo /tmp/ms.deb https://packages.microsoft.com/config/debian/13/packages-microsoft-prod.deb && \
