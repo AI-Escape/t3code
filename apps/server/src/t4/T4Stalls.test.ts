@@ -2,16 +2,21 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
+import type * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
   CommandId,
+  EnvironmentId,
   MessageId,
   type OrchestrationV2DomainEvent,
   ProjectId,
@@ -21,17 +26,28 @@ import {
   RUN_STOPPED_BY_PROVIDER_REASON,
   RUN_STOPPED_BY_USER_REASON,
   RunId,
+  RuntimeRequestId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as WorkflowAgentThreads from "../workflows/WorkflowAgentThreads.ts";
+import { WorkflowAgents } from "../workflows/WorkflowAgents.ts";
+import { unavailable as unavailableForge, WorkflowForge } from "../workflows/WorkflowForge.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
 import * as T4PlanBriefGate from "./planBriefGate.ts";
@@ -531,6 +547,20 @@ interface StalledTurn {
   readonly parentId: ThreadId;
   /** Its latest turn ends by itself. */
   readonly ends: (status: "completed" | "failed") => Effect.Effect<void>;
+  /** The workflow step whose agent works in this turn. */
+  readonly step: { readonly threadId: ThreadId; readonly turnId: RunId };
+  readonly agents: WorkflowAgents["Service"];
+  readonly mcp: OrchestratorMcpService.OrchestratorMcpService["Service"];
+  /** What `starts` sets going runs. */
+  readonly untilRunning: (starts?: Effect.Effect<unknown>) => Effect.Effect<void>;
+  /** Its latest turn answers this and ends. */
+  readonly finish: (text: string) => Effect.Effect<void>;
+  /** Its latest turn asks the user something they can answer later. */
+  readonly ask: Effect.Effect<void>;
+  /** That question is closed. */
+  readonly questionCloses: Effect.Effect<void>;
+  /** The helper's task at its parent ends so. */
+  readonly taskEnds: Effect.Effect<{ readonly status: string; readonly result: string | null }>;
 }
 const stop = (reason?: string) => (turn: StalledTurn) =>
   turn.orchestrator
@@ -562,7 +592,11 @@ const endsByTheKill = (turn: StalledTurn) => turn.ends("failed");
 const recoverTurn = Effect.fn(function* (input: {
   readonly at?: Partial<Record<Moment, (turn: StalledTurn) => Effect.Effect<unknown>>>;
   /** The turn is a helper's, whose parent runs. `done`: its task has ended, and T3 had more for it. */
-  readonly helper?: "working" | "done";
+  readonly helper?: "working" | "done" | "with a follow-up task";
+  /** What the turn was asked to return. */
+  readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
+  /** A workflow step waits for the turn from the start. */
+  readonly awaited?: true;
   /** The next message waits, so it runs as soon as the cut turn ends. */
   readonly nextMessage?: true;
   /** The provider has not acted on the cut when the note goes out, so the note waits its turn. */
@@ -638,12 +672,19 @@ const recoverTurn = Effect.fn(function* (input: {
         Stream.runDrain,
         Effect.forkScoped({ startImmediately: true }),
       );
-    const isRunning = heard(
-      (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
-    );
+    const isStart = (event: OrchestrationV2DomainEvent) =>
+      event.type === "provider-turn.updated" && event.payload.status === "running";
+    const isRunning = heard(isStart);
     const startsRunning = <A, EA, R>(starts: Effect.Effect<A, EA, R>) =>
       Effect.gen(function* () {
-        const running = yield* isRunning;
+        // Drains at every event: T3 asks for a waiting turn's start once the turn before it ended.
+        const running = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.tap(() => worker.drain()),
+          Stream.filter(isStart),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
         yield* starts;
         yield* worker.drain();
         yield* Fiber.join(running);
@@ -662,6 +703,9 @@ const recoverTurn = Effect.fn(function* (input: {
         text,
         attachments: [],
         dispatchMode: { type },
+        ...(text === "work" && input.outputSchema !== undefined
+          ? { outputSchema: input.outputSchema }
+          : {}),
         createdBy,
         creationSource: "web",
       });
@@ -711,6 +755,112 @@ const recoverTurn = Effect.fn(function* (input: {
         );
         yield* Fiber.join(ended);
       }).pipe(Effect.scoped, Effect.orDie);
+    const agents = yield* Layer.build(
+      WorkflowAgentThreads.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            // Waiting for a step's turn and cancelling it use none of these three.
+            Layer.succeed(ThreadIssueService.ThreadIssueService, {} as never),
+            Layer.succeed(ThreadLaunchService.ThreadLaunchService, {} as never),
+            Layer.succeed(ProjectService.ProjectService, {} as never),
+            ProviderRegistry.layerEmpty,
+            Layer.succeed(WorkflowForge, unavailableForge),
+          ),
+        ),
+      ),
+    ).pipe(Effect.map(Context.get(WorkflowAgents)));
+    const mcp = yield* Layer.build(
+      OrchestratorMcpService.layer.pipe(Layer.provide(ProviderRegistry.layerEmpty)),
+    ).pipe(Effect.map(Context.get(OrchestratorMcpService.OrchestratorMcpService)));
+    const finish = (text: string) =>
+      Effect.gen(function* () {
+        const { turn: started, events } = turns.findLast(({ turn }) => turn.threadId === threadId)!;
+        const now = yield* DateTime.now;
+        const messageId = MessageId.make(`reply:${started.runId}`);
+        yield* Queue.offer(events, {
+          type: "message.updated",
+          driver,
+          message: {
+            id: messageId,
+            threadId: started.threadId,
+            runId: started.runId,
+            nodeId: started.rootNodeId,
+            role: "assistant",
+            text,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "provider",
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* Queue.offer(events, {
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            id: TurnItemId.make(`reply-item:${started.runId}`),
+            threadId: started.threadId,
+            runId: started.runId,
+            nodeId: started.rootNodeId,
+            providerThreadId: started.providerThread.id,
+            providerTurnId: ProviderTurnId.make(`provider-turn:${started.attemptId}`),
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: started.runOrdinal * 100 + 50,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "assistant_message",
+            messageId,
+            text,
+            streaming: false,
+          },
+        });
+        yield* ends("completed");
+      });
+    const question = (status: "pending" | "resolved") =>
+      heard((event) => event.type === "runtime-request.updated" && event.payload.status === status);
+    const ask = Effect.gen(function* () {
+      const { turn: started, events } = turns.findLast(({ turn }) => turn.threadId === threadId)!;
+      const asked = yield* question("pending");
+      yield* Queue.offer(events, {
+        type: "runtime_request.updated",
+        driver,
+        threadId: started.threadId,
+        runtimeRequest: {
+          id: RuntimeRequestId.make("question"),
+          nodeId: started.rootNodeId,
+          providerTurnId: ProviderTurnId.make(`provider-turn:${started.attemptId}`),
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: yield* DateTime.now,
+          resolvedAt: null,
+        },
+      });
+      yield* Fiber.join(asked);
+    }).pipe(Effect.orDie, Effect.scoped);
+    const questionCloses = question("resolved").pipe(
+      Effect.flatMap(Fiber.join),
+      Effect.orDie,
+      Effect.scoped,
+    );
+    const taskEnds = Effect.gen(function* () {
+      const ended = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filterMap((event) =>
+          event.type === "subagent.updated" && event.payload.completedAt !== null
+            ? Result.succeed(event.payload)
+            : Result.failVoid,
+        ),
+        Stream.runHead,
+      );
+      const { status, result } = Option.getOrThrow(ended);
+      return { status, result };
+    }).pipe(Effect.orDie);
     if (input.helper !== undefined) {
       const run = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
       yield* startsRunning(
@@ -736,11 +886,55 @@ const recoverTurn = Effect.fn(function* (input: {
         yield* worker.drain();
         yield* startsRunning(say("more", "start_immediately", "system"));
       }
+      if (input.helper === "with a follow-up task") {
+        const firstEnds = yield* taskEnds.pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* finish("the first help");
+        yield* Fiber.join(firstEnds);
+        yield* startsRunning(
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("follow-up"),
+            threadId,
+            messageId: MessageId.make("message:follow-up"),
+            senderThreadId: parentId,
+            text: "help more",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          }),
+        );
+      }
     }
     // The user's own message would reopen the helper's task, which a parent's Stop reaches anyway.
     const nextBy = input.helper === "done" ? "system" : "user";
     if (input.nextMessage === true) yield* say("next", "queue_after_active", nextBy);
-    turn = { orchestrator, threads, worker, threadId, parentId, ends };
+    const cutRun = (yield* orchestrator.getThreadProjection(threadId)).runs.findLast(
+      (run) => run.status === "running",
+    )!;
+    const step = { threadId, turnId: cutRun.id };
+    const untilRunning: StalledTurn["untilRunning"] = (starts = Effect.void) =>
+      startsRunning(starts).pipe(Effect.orDie, Effect.scoped);
+    turn = {
+      orchestrator,
+      threads,
+      worker,
+      threadId,
+      parentId,
+      step,
+      agents,
+      mcp,
+      untilRunning,
+      ends,
+      finish,
+      ask,
+      questionCloses,
+      taskEnds,
+    };
+    const stepEnds =
+      input.awaited === true
+        ? yield* agents.result(step).pipe(Effect.forkScoped({ startImmediately: true }))
+        : undefined;
 
     const clock = yield* Clock.Clock;
     let sends = 0;
@@ -848,9 +1042,11 @@ const recoverTurn = Effect.fn(function* (input: {
       yield* reactor.handle({ type: "turn-item.updated", threadId, payload: dropped } as never);
     } else if (input.afterwards !== undefined) {
       // The cut turn ends now, so the next message runs while the note still waits behind it.
-      if (input.nextMessage === true) yield* startsRunning(Effect.void);
+      if (input.nextMessage === true && input.cutStaysOpen === true) {
+        yield* startsRunning(Effect.void);
+      }
       yield* input.afterwards(turn);
-      if (input.stalledBefore !== true) yield* Fiber.join(noteDecided);
+      if (input.cutStaysOpen === true) yield* Fiber.join(noteDecided);
     }
     const { runs, turnItems } = yield* orchestrator.getThreadProjection(threadId);
     return {
@@ -861,6 +1057,7 @@ const recoverTurn = Effect.fn(function* (input: {
         run.userMessageId.includes("t4:stall-note:") ? [run.status] : [],
       ),
       stalls,
+      ...(stepEnds === undefined ? {} : { step: yield* Fiber.join(stepEnds) }),
     };
   }).pipe(Effect.provide(layer));
 });
@@ -1048,6 +1245,248 @@ describe("a Stop T3 accepted outlives stall recovery (AI-902)", () => {
         },
       });
       expect(stops).toEqual([]);
+      expect(restarts).toEqual([]);
+    }),
+  );
+});
+
+describe("whoever waits for a cut turn follows its restart (AI-908)", () => {
+  const finished = (reply: string) => ({ ending: "completed", detail: "", reply });
+  const stopped = { ending: "stopped", detail: "interrupted", reply: "" };
+
+  it.effect("a workflow step takes the restarted turn's reply", () =>
+    Effect.gen(function* () {
+      const { step } = yield* recoverTurn({
+        awaited: true,
+        afterwards: (turn) => turn.untilRunning().pipe(Effect.andThen(turn.finish("done"))),
+      });
+      expect(step).toEqual(finished("done"));
+    }),
+  );
+
+  it.effect("a step's note that another turn took in unread is answered by the turn after it", () =>
+    Effect.gen(function* () {
+      const { step } = yield* recoverTurn({
+        awaited: true,
+        nextMessage: true,
+        afterwards: (turn) =>
+          Effect.orDie(turn.worker.drain()).pipe(
+            Effect.andThen(turn.untilRunning(turn.finish("about the next message"))),
+            Effect.andThen(turn.finish("done")),
+          ),
+      });
+      expect(step).toEqual(finished("done"));
+    }),
+  );
+
+  it.effect("the restarted turn can return what the step asked for, in a turn of its own", () =>
+    Effect.gen(function* () {
+      const { step } = yield* recoverTurn({
+        awaited: true,
+        nextMessage: true,
+        outputSchema: {
+          type: "object",
+          properties: { merged: { type: "boolean" } },
+          required: ["merged"],
+          additionalProperties: false,
+        },
+        afterwards: (turn) =>
+          Effect.gen(function* () {
+            const { runs } = yield* Effect.orDie(
+              turn.orchestrator.getThreadProjection(turn.threadId),
+            );
+            expect(runs.map(({ status }) => status)).toEqual(["interrupted", "running", "queued"]);
+            yield* turn.untilRunning(turn.finish("about the next message"));
+            yield* turn.threads
+              .submitRunOutput({
+                threadId: turn.threadId,
+                commandId: CommandId.make("submit"),
+                json: '{"merged":true}',
+              })
+              .pipe(Effect.orDie);
+            yield* turn.finish("done");
+          }),
+      });
+      expect(step).toEqual({ ...finished("done"), output: { merged: true } });
+    }),
+  );
+
+  it.effect.each([
+    ["its restart cannot be sent", { failedSends: 9 }],
+    ["it stalled before", { stalledBefore: true }],
+  ] as const)("a step ends as stopped when no restart comes: %s", ([, input]) =>
+    Effect.gen(function* () {
+      expect((yield* recoverTurn({ awaited: true, ...input })).step).toEqual(stopped);
+    }),
+  );
+
+  it.effect("a step whose agent somebody stopped ends as stopped", () =>
+    Effect.gen(function* () {
+      const { step } = yield* recoverTurn({ awaited: true, at: { "before the note": stop() } });
+      expect(step).toEqual(stopped);
+    }),
+  );
+
+  const cancelled = "Its workflow run was cancelled";
+  it.effect.each([
+    ["while the cut turn is ending", "before", { cutStaysOpen: true }, [cancelled], []],
+    ["once the cut turn has ended", "before", {}, [cancelled], []],
+    [
+      "once the cut turn has ended, and leaves the next message's turn alone",
+      "before",
+      { nextMessage: true },
+      [cancelled],
+      [],
+    ],
+    ["in the restarted turn", "after", {}, [STALL_RECOVERY_REASON, cancelled], ["interrupted"]],
+    [
+      "in the turn that took the note in",
+      "after",
+      { nextMessage: true },
+      [STALL_RECOVERY_REASON, cancelled],
+      [],
+    ],
+  ] as const)("cancelling a workflow stops its agent %s", ([, when, input, stops, restarts]) =>
+    Effect.gen(function* () {
+      let answer: string | undefined;
+      const cancel = (turn: StalledTurn) =>
+        turn.agents.interrupt(turn.step).pipe(
+          Effect.orDie,
+          Effect.tap((ended) => Effect.sync(() => (answer = ended))),
+        );
+      const ended = yield* recoverTurn(
+        when === "before"
+          ? { ...input, at: { "before the note": cancel } }
+          : {
+              ...input,
+              afterwards: (turn) =>
+                Effect.gen(function* () {
+                  if (!("nextMessage" in input)) yield* turn.untilRunning();
+                  const ends = yield* turn.agents
+                    .result(turn.step)
+                    .pipe(Effect.forkScoped({ startImmediately: true }));
+                  yield* cancel(turn);
+                  yield* Effect.orDie(turn.worker.drain());
+                  expect(yield* Effect.orDie(Fiber.join(ends))).toEqual(stopped);
+                }).pipe(Effect.scoped),
+            },
+      );
+      expect(answer).toBe("stopped");
+      expect(ended).toMatchObject({ stops, restarts });
+    }),
+  );
+
+  it.effect.each(["working", "with a follow-up task"] as const)(
+    "a helper's parent gets the restarted turn's result (helper: %s)",
+    (helper) =>
+      recoverTurn({
+        helper,
+        afterwards: (turn) =>
+          Effect.gen(function* () {
+            const ends = yield* turn.taskEnds.pipe(Effect.forkScoped({ startImmediately: true }));
+            yield* turn.untilRunning();
+            const { runs } = yield* Effect.orDie(
+              turn.orchestrator.getThreadProjection(turn.threadId),
+            );
+            expect(runs.at(-1)!.delegatedTaskId).toBe(runs.at(-2)!.delegatedTaskId);
+            yield* turn.finish("the help");
+            expect(yield* Fiber.join(ends)).toEqual({ status: "completed", result: "the help" });
+          }).pipe(Effect.scoped),
+      }),
+  );
+
+  const byParent = ({ parentId }: StalledTurn): McpInvocationScope => ({
+    environmentId: EnvironmentId.make("environment:stall"),
+    requestNamespace: "provider-session:stall",
+    thread: {
+      threadId: parentId,
+      providerSessionId: "provider-session:stall",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  });
+  it.effect.each([
+    [
+      "task_cancel",
+      (turn: StalledTurn) =>
+        Effect.gen(function* () {
+          const task = turn.orchestrator
+            .getThreadProjection(turn.parentId)
+            .pipe(Effect.map(({ subagents }) => subagents[0]!));
+          const { status } = yield* turn.mcp.cancelTask(byParent(turn), {
+            taskId: (yield* task).id,
+          });
+          expect((yield* task).cancelledRunId).toBe(turn.step.turnId);
+          return status as string;
+        }).pipe(Effect.orDie),
+      "cancel_requested",
+    ],
+    [
+      "t3_thread_interrupt",
+      (turn: StalledTurn) =>
+        turn.mcp
+          .interruptThread(byParent(turn), { threadId: turn.threadId, runId: turn.step.turnId })
+          .pipe(
+            Effect.map(({ status }): string => status),
+            Effect.orDie,
+          ),
+      "interrupt_requested",
+    ],
+  ] as const)("%s reaches a helper whose restart is still to come", ([, act, expected]) =>
+    Effect.gen(function* () {
+      let answer: string | undefined;
+      const { stops, restarts } = yield* recoverTurn({
+        helper: "working",
+        at: {
+          "before the note": (turn) =>
+            act(turn).pipe(Effect.tap((status) => Effect.sync(() => (answer = status)))),
+        },
+      });
+      expect(answer).toBe(expected);
+      expect(stops).toEqual(["Stopped by an agent"]);
+      expect(restarts).toEqual([]);
+    }),
+  );
+
+  it.effect("stopping a helper's restarted turn closes the question its cut turn asked", () =>
+    recoverTurn({
+      helper: "working",
+      at: { "before its silence": ({ ask }) => ask },
+      afterwards: (turn) =>
+        Effect.gen(function* () {
+          yield* turn.untilRunning();
+          const closes = yield* turn.questionCloses.pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const { runtimeRequests } = yield* turn.orchestrator.getThreadProjection(turn.threadId);
+          expect(runtimeRequests.map(({ status }) => status)).toEqual(["pending"]);
+          yield* stop()(turn);
+          yield* turn.worker.drain();
+          yield* Fiber.join(closes);
+        }).pipe(Effect.orDie, Effect.scoped),
+    }),
+  );
+
+  it.effect("a helper's parent is told when the restart is refused", () =>
+    Effect.gen(function* () {
+      let ends: Fiber.Fiber<{ readonly status: string }> | undefined;
+      const { restarts } = yield* recoverTurn({
+        helper: "working",
+        at: {
+          "before the note": (turn) =>
+            turn.taskEnds.pipe(
+              Effect.forkDetach({ startImmediately: true }),
+              Effect.tap((fiber) => Effect.sync(() => (ends = fiber))),
+              Effect.andThen(stop()(turn)),
+            ),
+        },
+        afterwards: () =>
+          Effect.suspend(() => Fiber.join(ends!)).pipe(
+            Effect.tap(({ status }) => Effect.sync(() => expect(status).toBe("interrupted"))),
+          ),
+      });
       expect(restarts).toEqual([]);
     }),
   );

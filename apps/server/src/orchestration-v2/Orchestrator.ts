@@ -170,9 +170,9 @@ import {
 } from "../t4/questionBrief.ts";
 import {
   decidedStop,
+  restartedRunId,
   STALL_NOTE_STOPPED,
   STALL_RECOVERY_REASON,
-  stallRestarts,
   stallNoteCutRunId,
 } from "../t4/t4Notes.ts";
 import { accountPoolBlockedUntil } from "../t4/limitCapacity.ts";
@@ -191,6 +191,7 @@ import {
   resolveCodexReusableSessionId,
 } from "../t4/codexAccounts.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import * as StallRestarts from "../t4/stallRestarts.ts";
 import {
   connectionBoxId,
   connectionOnBox,
@@ -590,6 +591,17 @@ export interface OrchestratorV2Shape {
   readonly helperLimitStop: (
     run: OrchestrationV2Run,
   ) => Effect.Effect<HelperLimitStop | null, OrchestratorProjectionError>;
+  /**
+   * Where the run goes on: T3's own restarts of it and, t4 fork (AI-908), the stall guard's, in any
+   * order. `pending` while the guard's note is still to come or to be read; `run` is the cut one then.
+   */
+  readonly followRestarts: (
+    runs: ReadonlyArray<OrchestrationV2Run>,
+    source: OrchestrationV2Run,
+  ) => Effect.Effect<
+    { readonly run: OrchestrationV2Run; readonly pending: boolean },
+    OrchestratorProjectionError
+  >;
   readonly interruptRunFollowingRestart: (
     command: Extract<OrchestrationV2Command, { readonly type: "run.interrupt" }>,
   ) => Effect.Effect<
@@ -3031,6 +3043,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const cutRunId = stallNoteCutRunId(messageId);
     return cutRunId === undefined ? Effect.succeed(false) : wasStoppedSinceCut(threadId, cutRunId);
   };
+
+  const followRestarts: OrchestratorV2Shape["followRestarts"] = Effect.fn(
+    "Orchestrator.followRestarts",
+  )(
+    function* (runs, source) {
+      const { threadId } = source;
+      let run = latestRestartContinuation(runs, source);
+      while (
+        (run.status === "interrupted" || run.status === "failed") &&
+        (yield* stallCutRecord(threadId, run.id)) !== undefined
+      ) {
+        const cut = run;
+        // Asked before the reads: the guard sends the note first and is done after.
+        const isComing = StallRestarts.isComing(cut);
+        const all = (yield* projectionStore.getThreadRecords(threadId, ["runs"])).runs;
+        const later = all.filter((other) => other.id !== cut.id && runRanAfter(other, cut));
+        const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+          messageRoles: ["user"],
+          messageRunIds: later.map(({ id }) => id),
+        });
+        // The message says which run reads it, also after it joined a turn or was sent again.
+        const note = messages.findLast(({ id }) => stallNoteCutRunId(id) === cut.id);
+        const reader = later.find(({ id }) => id === note?.runId);
+        if (note === undefined || reader === undefined) {
+          return { run: cut, pending: isComing };
+        }
+        // A turn can end before it read a note that joined it. The note then gets another turn.
+        if (!isActiveRun(reader) && reader.status !== "queued") {
+          const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+            turnItemTypes: ["user_message"],
+            turnItemStatuses: ["pending"],
+            turnItemRunIds: [reader.id],
+          });
+          if (
+            turnItems.some(
+              (item) =>
+                item.type === "user_message" && item.messageId === note.id && isUnreadSteer(item),
+            ) &&
+            !(yield* isStoppedStallNote(threadId, note.id))
+          ) {
+            return { run: cut, pending: true };
+          }
+        }
+        run = latestRestartContinuation(all, reader);
+      }
+      return { run, pending: false };
+    },
+    (effect, _runs, { threadId }) =>
+      effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+  );
 
   const cancelStaleQuestionWakes = Effect.fn("Orchestrator.cancelStaleQuestionWakes")(function* (
     projection: OrchestrationV2ThreadProjection,
@@ -8838,7 +8900,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
+    // t4 fork (AI-908): the note of a stall restart goes on with the turn it names.
+    const stallCutRunId = stallNoteCutRunId(command.messageId);
     const keepRunIds = [
+      stallCutRunId,
       command.manualContinuationOfRunId,
       command.restartContinuationOfRunId,
       command.usageLimitContinuationOfRunId,
@@ -9102,6 +9167,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // spawned the work, which delegatedTaskRuns traces through its delivery message.
     const taskSourceRunId =
       command.restartContinuationOfRunId ??
+      stallCutRunId ??
       (command.delegatedCompletion === undefined ? command.steerFollowUpOfRunId : undefined);
     const continuedTaskId = projection.runs.find((run) =>
       taskSourceRunId === undefined
@@ -9345,7 +9411,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const continuedRunId =
       command.restartContinuationOfRunId ??
       command.usageLimitContinuationOfRunId ??
-      command.manualContinuationOfRunId;
+      command.manualContinuationOfRunId ??
+      stallCutRunId;
     const outputSchema =
       command.outputSchema ??
       (continuedRunId === undefined
@@ -9364,7 +9431,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const output = outputSchema === undefined ? {} : { outputSchema };
     if (
-      (freshContext || command.outputSchema !== undefined) &&
+      (freshContext ||
+        command.outputSchema !== undefined ||
+        // A follow-up task's result is read from its own turns as well.
+        (stallCutRunId !== undefined &&
+          (outputSchema !== undefined || continuedTaskId !== undefined))) &&
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
     ) {
       dispatchMode = { type: "queue_after_active" };
@@ -18101,7 +18172,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effect.status === "pending" || effect.status === "running";
 
   const awaitsRestartContinuation = (run: OrchestrationV2Run) =>
-    getRestartContinuation(run).pipe(Effect.map(Option.exists(isPendingRestartContinuation)));
+    StallRestarts.isComing(run)
+      ? Effect.succeed(true)
+      : getRestartContinuation(run).pipe(Effect.map(Option.exists(isPendingRestartContinuation)));
 
   const restartBlocksAutoSettlement = Effect.fnUntraced(function* (run: OrchestrationV2Run) {
     const continuation = yield* getRestartContinuation(run);
@@ -18187,6 +18260,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return (yield* limitStop(run))?.held === true;
   });
 
+  const stallHolds = yield* FiberMap.make<RunId>();
+  // t4 fork (AI-908): the stall guard cut this helper run and its note is still to come. A note that
+  // is refused or fails writes nothing, so the parent is told once that is decided.
+  const awaitsStallNote = (cut: OrchestrationV2Run) =>
+    FiberMap.run(
+      stallHolds,
+      cut.id,
+      StallRestarts.decided(cut).pipe(Effect.andThen(resyncParentTask(cut.threadId))),
+      { onlyIfMissing: true },
+    ).pipe(Effect.as(true));
+
   const childAwaitsFollowUp = (
     child: Pick<DelegatedChildControls, "turnItems">,
     runs: ReadonlyArray<OrchestrationV2Run>,
@@ -18204,7 +18288,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           run.id !== settledContinuationOf &&
           (run.id === resultRun.id || runRanAfter(run, resultRun)),
       ),
-      awaitsRestartContinuation,
+      Effect.fnUntraced(function* (run) {
+        return StallRestarts.isComing(run)
+          ? yield* awaitsStallNote(run)
+          : yield* awaitsRestartContinuation(run);
+      }),
     ).pipe(
       Effect.flatMap((pending) =>
         pending.includes(true) ? Effect.succeed(true) : awaitsLimitResume(resultRun),
@@ -18947,7 +19035,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let run: OrchestrationV2Run | undefined = resultRun;
     while (run !== undefined && !resultRunIds.has(run.id)) {
       resultRunIds.add(run.id);
-      const previousRunId: RunId | undefined = run.restartContinuationOfRunId;
+      const previousRunId: RunId | undefined = restartedRunId(run);
       run =
         previousRunId === undefined
           ? undefined
@@ -20652,7 +20740,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cause: `Run ${command.runId} no longer exists.`,
             });
           }
-          const run = latestRestartContinuation(projection.runs, source);
+          const { run, pending } = yield* followRestarts(projection.runs, source);
           const target = { ...command, runId: run.id };
           if (run.status === "queued") {
             const dispatch = yield* dispatchWithReceiptEffect({
@@ -20674,13 +20762,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
           const continuation = yield* getRestartContinuation(run).pipe(mapDispatchError(command));
           // The failure reactor may not have acquired this lock to queue its retry yet.
-          const owesContinuation = Option.isSome(continuation)
-            ? isPendingRestartContinuation(continuation.value)
-            : run.status === "failed" &&
-              run.restartContinuationOfRunId !== undefined &&
-              (yield* readContinuationStartRetry(command.threadId, run.id).pipe(
-                mapDispatchError(command),
-              )) !== undefined;
+          const owesContinuation =
+            pending ||
+            (Option.isSome(continuation)
+              ? isPendingRestartContinuation(continuation.value)
+              : run.status === "failed" &&
+                run.restartContinuationOfRunId !== undefined &&
+                (yield* readContinuationStartRetry(command.threadId, run.id).pipe(
+                  mapDispatchError(command),
+                )) !== undefined);
           if (!owesContinuation) return { run };
           if (run.rootNodeId === null || run.providerThreadId === null) {
             return yield* new OrchestratorDispatchError({
@@ -20705,7 +20795,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const pendingStallRestarts = Effect.fnUntraced(
     function* (run: OrchestrationV2Run) {
       const { threadId } = run;
-      const sending = stallRestarts.get(threadId);
+      const sending = StallRestarts.comingIn(threadId);
       if (sending !== undefined) return [sending];
       const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
         runStatuses: ["queued"],
@@ -21791,7 +21881,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const stopped = latestExecutedRun(child.runs);
         const held =
           stopped !== null &&
-          (yield* limitStop(stopped).pipe(mapDispatchError(command)))?.held === true;
+          // AI-908: also between the stall guard's cut and its restart.
+          (StallRestarts.isComing(stopped) ||
+            (yield* limitStop(stopped).pipe(mapDispatchError(command)))?.held === true);
         yield* threadDispatch.withLock(
           command.threadId,
           Effect.gen(function* () {
@@ -21851,6 +21943,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
     }),
+    followRestarts,
     interruptRunFollowingRestart,
     settleForceStop,
     restartContinuationPending: Effect.fn("OrchestratorV2.restartContinuationPending")(
@@ -21859,7 +21952,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     ),
     awaitRestartContinuation: Effect.fn("OrchestratorV2.awaitRestartContinuation")(function (run) {
-      return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
+      return StallRestarts.decided(run).pipe(
+        Effect.andThen(effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`)),
+        Effect.ignore,
+      );
     }),
     dispatch: dispatchWithReceipt,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {

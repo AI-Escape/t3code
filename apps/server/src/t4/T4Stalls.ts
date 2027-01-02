@@ -30,8 +30,8 @@ import {
   STALL_OPENING,
   STALL_RECOVERY_REASON,
   stallNoteId,
-  stallRestarts,
 } from "./t4Notes.ts";
+import * as StallRestarts from "./stallRestarts.ts";
 import { limitedT3Tool } from "./t3ToolTime.ts";
 
 const TOOL_ITEM_TYPES = new Set([
@@ -311,8 +311,7 @@ export const sweep = Effect.gen(function* () {
     // AI-875: what the cut takes with it is read before it: a held card, and a secret card of this
     // turn. Every other card stays open.
     const heldCard = yield* held.peek(thread.id, silent.runId);
-    stallRestarts.set(thread.id, silent.runId);
-    yield* Effect.gen(function* () {
+    const recovery = Effect.gen(function* () {
       const cut = yield* threads
         .interruptThread({
           projectId: thread.projectId,
@@ -398,6 +397,8 @@ export const sweep = Effect.gen(function* () {
           error: sent.failure,
         });
       }
-    }).pipe(Effect.ensuring(Effect.sync(() => stallRestarts.delete(thread.id))));
+    });
+    const restarts = !finishedUnrecorded && previous.length === 0;
+    yield* restarts ? StallRestarts.during(thread.id, silent.runId, recovery) : recovery;
   }
 }).pipe(Effect.ignoreCause({ log: true }));
