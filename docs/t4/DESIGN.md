@@ -609,6 +609,10 @@ question, and any other role stood still: its check-ins were held, or failed on 
   (AI-889) also brings a model along, and that one is nobody's pick.
 - **Not being able to read a quota is no reason to move or to skip a model**, as for reviews. What was
   known to be used up stays so until its reset, or for an hour when nobody knows that.
+- **No role moves while T3 has yet to check the provider of its own model, its present one or a
+  fallback.** Until the first check T3 holds a placeholder that says "not installed", and right after a
+  restart a role left a model that was fine. Leaving such a provider out is no answer either: a role whose
+  own provider is signed out would go back to it at every restart.
 - **A model that stopped the role counts as used up although it reads as free**, but only after five
   minutes: T3 goes on with another account of the same model within a minute or two. Without the first
   rule a wrong reading would move the role back and forth every minute.

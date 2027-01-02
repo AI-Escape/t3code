@@ -30,7 +30,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { ProjectService } from "../project/ProjectService.ts";
-import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import { mergeProviderSnapshot, ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4Delivery from "./T4Delivery.ts";
@@ -222,6 +222,18 @@ const providersWith = (quota: Quota): ReadonlyArray<ServerProvider> => {
     // Without windows nobody knows whether Neon has room.
     provider("antigravity", BASE_MS, [["gemini-4-neon", "Gemini Neon"]], limits("neon")),
   ];
+};
+
+/** As the registry publishes T3's placeholder over what it saved before the restart. */
+const beforeFirstCheck = (saved: ServerProvider): ServerProvider => {
+  const { usageLimits: _unread, ...rest } = saved;
+  return mergeProviderSnapshot(saved, {
+    ...rest,
+    installed: false,
+    status: "warning",
+    auth: { status: "unknown" },
+    models: saved.driver === "antigravity" ? [] : saved.models,
+  });
 };
 
 const LAUNCH_PRESETS = {
@@ -1086,7 +1098,9 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
     readonly rm?: Partial<OrchestrationV2ThreadShell>;
   }) {
     yield* TestClock.setTime(BASE_MS);
-    const world: { quota: Quota } = { quota: { opus: [input.resetAt], ...input.quota } };
+    const world: { quota: Quota; isRestarted?: boolean } = {
+      quota: { opus: [input.resetAt], ...input.quota },
+    };
     const h = makeEnvHarness({
       initialRm: {
         ...stoppedOnOpus(RESET_ISO),
@@ -1094,7 +1108,10 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         limitRecovery: null,
         ...input.rm,
       },
-      providers: () => providersWith(world.quota),
+      providers: () => {
+        const providers = providersWith(world.quota);
+        return world.isRestarted ? providers.map(beforeFirstCheck) : providers;
+      },
     });
     const sweep = T4ReleaseGuard.sweep.pipe(Effect.provide(h.baseLayer));
     const call = yield* callerOf(h.baseLayer);
@@ -1244,6 +1261,31 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
         const { question } = yield* stoppedCard({ resetAt, quota, ...(rm && { rm }) });
         const shown = (yield* question).options.map((o) => `${o.label}: ${o.description}`);
         expect([name, ...shown]).toEqual([name, ...options]);
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("calls no provider missing that T3 has not checked since its start (AI-930)", () =>
+    Effect.gen(function* () {
+      for (const [model, slug] of [
+        ["GPT-6.3 Astra, high", "gpt-6.3-astra"],
+        ["Neon 4, high", "gemini-4-neon"],
+      ] as const) {
+        const { h, world, card, question, answer } = yield* stoppedCard({
+          resetAt: OPENED_MS + 5 * 24 * HOUR,
+          quota: {},
+        });
+        const requestId = String((yield* card)?.requestId);
+        world.isRestarted = true;
+        const { options, brief } = yield* question;
+        expect(options.map(({ label }) => label)).toEqual([
+          "Wait until Dec 24, 3:19 AM PT (Recommended)",
+          "Retry now",
+        ]);
+        expect(brief).toContain("No usual model has known quota left.");
+        yield* answer(`Switch to ${model}`, requestId);
+        expect(yield* card).toBeUndefined();
+        expect(h.switches.map(({ modelSelection }) => modelSelection.model)).toEqual([slug]);
       }
     }).pipe(Effect.provide(TestClock.layer())),
   );
