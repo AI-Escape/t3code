@@ -62,6 +62,8 @@ export interface RmModels {
   readonly all: ReadonlyArray<RmModel>;
   /** What the card lists: the models with quota left, without the one that stopped. */
   readonly offered: ReadonlyArray<RmModel>;
+  /** Of the same models, the used-up one that has quota again first, and when. */
+  readonly returning: { readonly model: RmModel; readonly at: number } | null;
 }
 
 /** `opus` and `5.6` of `claude-opus-5-6`. */
@@ -91,6 +93,10 @@ export const describeModel = (name: string, effort: string | null): string =>
 /** The card's option for `model`; also how an answer that picked it begins. */
 export const switchLabel = (model: RmModel): string =>
   `Switch to ${describeModel(model.name, effortOf(model.selection))}`;
+
+/** The card's option for a model that has quota again at `at`, like `1:00 AM PT`. */
+export const timedSwitchLabel = (model: RmModel, at: string): string =>
+  `At ${at}, switch to ${describeModel(model.name, effortOf(model.selection))}`;
 
 const effortDescriptor = (model: ServerProviderModel) =>
   model.capabilities?.optionDescriptors?.find(
@@ -178,6 +184,18 @@ const withGeminiStatus = (
 const providerLabel = (driver: string) =>
   driver === "claudeAgent" ? "Claude" : driver === "codex" ? "Codex" : "Gemini";
 
+/** A 5-hour and a weekly limit can both be used up: the model has quota again after the last. */
+const usedUpUntil = (provider: ServerProvider, model: string, now: number): number | null => {
+  let until = now;
+  for (;;) {
+    const exhausted = exhaustedUsageWindow(provider, until, model);
+    if (exhausted === undefined) return until;
+    const resetsAt = Date.parse(exhausted.resetsAt ?? "");
+    if (!Number.isFinite(resetsAt)) return null;
+    until = resetsAt;
+  }
+};
+
 const capacityOf = (input: {
   readonly provider: ServerProvider;
   readonly enabledForProject: boolean;
@@ -203,11 +221,8 @@ const capacityOf = (input: {
       until: Number.isFinite(poolBlockedUntil) ? poolBlockedUntil : null,
     };
   }
-  const exhausted = exhaustedUsageWindow(provider, now, model);
-  if (exhausted !== undefined) {
-    const until = Date.parse(exhausted.resetsAt ?? "");
-    return { state: "used-up", until: Number.isFinite(until) ? until : null };
-  }
+  const until = usedUpUntil(provider, model, now);
+  if (until !== now) return { state: "used-up", until };
   const limits = provider.usageLimits;
   return provider.status !== "error" &&
     limits !== undefined &&
@@ -227,7 +242,7 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
   const env = input.env ?? process.env;
   const now = yield* Clock.currentTimeMillis;
   const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
-  if (Option.isNone(registry)) return { all: [], offered: [] } as RmModels;
+  if (Option.isNone(registry)) return { all: [], offered: [], returning: null } as RmModels;
   const settingsService = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const settings = Option.isNone(settingsService)
     ? Option.none()
@@ -290,14 +305,21 @@ export const loadRmModels = Effect.fn("t4.rmModels.load")(function* (input: {
       });
     }
   }
-  const offered = LISTED_FAMILIES.flatMap((family) => {
+  const listed = LISTED_FAMILIES.flatMap((family) => {
     const preset = presets.find((entry) => identityOf(entry.model).family === family);
     const model = all.find((entry) => entry.selection.model === preset?.model);
-    return model !== undefined &&
-      model.capacity.state === "free" &&
-      model.selection.model !== input.current
-      ? [model]
-      : [];
+    return model !== undefined && model.selection.model !== input.current ? [model] : [];
   });
-  return { all, offered } as RmModels;
+  const returning = listed
+    .flatMap((model) =>
+      model.capacity.state === "used-up" && model.capacity.until !== null
+        ? [{ model, at: model.capacity.until }]
+        : [],
+    )
+    .toSorted((left, right) => left.at - right.at)[0];
+  return {
+    all,
+    offered: listed.filter((model) => model.capacity.state === "free"),
+    returning: returning ?? null,
+  } as RmModels;
 });

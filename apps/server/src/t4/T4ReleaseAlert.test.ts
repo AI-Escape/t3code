@@ -1,3 +1,8 @@
+// oxlint-disable effecttsgo/node-builtin-import -- the account pools are files.
+// oxlint-disable effecttsgo/process-env-in-effect -- T4_CLAUDE_ACCOUNTS names them.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   AuthOrchestrationOperateScope,
@@ -34,6 +39,7 @@ import * as T4ReleaseGuard from "./T4ReleaseGuard.ts";
 import * as T4RunWatch from "./T4RunWatch.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Store from "./T4Store.ts";
+import { resetClaudeAccountState } from "./claudeAccounts.ts";
 import { readRmModelAnswer } from "./rmModelAnswer.ts";
 import { loadRmModels } from "./rmModels.ts";
 
@@ -180,6 +186,41 @@ const fixtureProviders = (now: number, resetIso: string, codexUsed = 20) => [
   ),
   provider("antigravity", now, [["gemini-4-neon", "Gemini Neon"]], []),
 ];
+
+type Quota = Partial<Record<"opus" | "fable" | "astra" | "neon", ReadonlyArray<number | null>>>;
+
+/** When each limit of a model that is used up resets (null: not known); the others have room. */
+const providersWith = (quota: Quota): ReadonlyArray<ServerProvider> => {
+  const limits = (family: keyof Quota, modelIds?: string[]) =>
+    (quota[family] ?? []).map((at) => ({
+      usedPercent: 100,
+      ...(at === null ? {} : { resetsAt: DateTime.formatIso(DateTime.makeUnsafe(at)) }),
+      ...(modelIds === undefined ? {} : { modelIds }),
+    }));
+  const room = { usedPercent: 10 };
+  return [
+    provider(
+      "claudeAgent",
+      BASE_MS + 365 * 24 * HOUR,
+      [
+        ["claude-opus-5-6", "Claude Opus 5.6"],
+        ["claude-fable-5-2", "Claude Fable 5.2"],
+      ],
+      [room, ...limits("opus", ["claude-opus-5-6"]), ...limits("fable", ["claude-fable-5-2"])],
+    ),
+    provider(
+      "codex",
+      BASE_MS + 365 * 24 * HOUR,
+      [
+        ["gpt-6.3-astra", "GPT-6.3-Astra"],
+        ["gpt-6.2-sol", "GPT-6.2-Sol"],
+      ],
+      [room, ...limits("astra", ["gpt-6.3-astra"])],
+    ),
+    // Without windows nobody knows whether Neon has room.
+    provider("antigravity", BASE_MS, [["gemini-4-neon", "Gemini Neon"]], limits("neon")),
+  ];
+};
 
 const LAUNCH_PRESETS = {
   ...T4Config.defaultT4ServerConfig,
@@ -892,8 +933,8 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
       const first = yield* card;
       // Only the usual models with known quota left: not Opus (used up), Neon (unknown) or Sol.
       expect(first?.options).toEqual([
-        wait,
-        "Switch to Fable 5.2, high",
+        "Switch to Fable 5.2, high (Recommended)",
+        "Wait until 1:46 PM PT",
         "Switch to GPT-6.3 Astra, high",
         "Retry now",
       ]);
@@ -1031,6 +1072,381 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
       ]);
     }).pipe(Effect.provide(TestClock.layer())),
   );
+
+  /** The card's time: the release manager stopped 15 minutes earlier. */
+  const OPENED_MS = BASE_MS + 15 * MIN;
+  const isoOf = (at: number) => DateTime.formatIso(DateTime.makeUnsafe(at));
+
+  /** A release manager that stopped on Opus until `resetAt`, and its card. */
+  const stoppedCard = Effect.fnUntraced(function* (input: {
+    readonly resetAt: number | null;
+    readonly quota: Quota;
+    readonly rm?: Partial<OrchestrationV2ThreadShell>;
+  }) {
+    yield* TestClock.setTime(BASE_MS);
+    const world: { quota: Quota } = { quota: { opus: [input.resetAt], ...input.quota } };
+    const h = makeEnvHarness({
+      initialRm: {
+        ...stoppedOnOpus(RESET_ISO),
+        usageLimitResetAt: input.resetAt === null ? null : isoOf(input.resetAt),
+        limitRecovery: null,
+        ...input.rm,
+      },
+      providers: () => providersWith(world.quota),
+    });
+    const sweep = T4ReleaseGuard.sweep.pipe(Effect.provide(h.baseLayer));
+    const call = yield* callerOf(h.baseLayer);
+    const card = call("GET", "/api/t4/pending").pipe(
+      Effect.map(({ body }) => (body.pending as ReadonlyArray<Record<string, unknown>>)[0]),
+    );
+    const question = Effect.flatMap(card, (open) =>
+      call("GET", `/api/t4/threads/t4-rm/question?requestId=${String(open?.requestId)}`),
+    ).pipe(
+      Effect.map(({ body }) => {
+        const asked = (
+          body.questions as ReadonlyArray<{
+            question: string;
+            options: ReadonlyArray<{ label: string; description: string }>;
+          }>
+        )[0]!;
+        return { ...asked, brief: (body.brief as { text: string }).text };
+      }),
+    );
+    let submission = 0;
+    const answer = Effect.fnUntraced(function* (text: string, requestId?: string) {
+      const id = requestId ?? String((yield* card)?.requestId);
+      const sent = { requestId: id, answer: text, submissionId: `submission-${++submission}` };
+      expect(yield* call("POST", "/api/t4/threads/t4-rm/answer", sent)).toEqual({
+        status: 200,
+        body: { ok: true },
+      });
+      return id;
+    });
+    yield* sweep;
+    yield* TestClock.setTime(OPENED_MS);
+    yield* sweep;
+    return { h, world, sweep, card, question, answer };
+  });
+
+  /** Opus' own pool, as t4's clients have one. */
+  const withClaudePool = (marks: Record<string, Record<string, number>>) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-rm-pool-"));
+        NodeFS.writeFileSync(NodePath.join(dir, "c1.token"), "token");
+        NodeFS.writeFileSync(NodePath.join(dir, "state.json"), JSON.stringify(marks));
+        process.env.T4_CLAUDE_ACCOUNTS = NodePath.join(dir, "c1.token");
+        process.env.CLAUDE_CONFIG_DIR = dir;
+        resetClaudeAccountState();
+        return dir;
+      }),
+      (dir) =>
+        Effect.sync(() => {
+          delete process.env.T4_CLAUDE_ACCOUNTS;
+          delete process.env.CLAUDE_CONFIG_DIR;
+          resetClaudeAccountState();
+          NodeFS.rmSync(dir, { recursive: true, force: true });
+        }),
+    );
+
+  it.effect("recommends what gets releases moving soonest (AI-928)", () =>
+    Effect.gen(function* () {
+      const inFiveDays = OPENED_MS + 5 * 24 * HOUR;
+      const soon = OPENED_MS + 2 * HOUR;
+      const asToday = [
+        "Wait until Dec 24, 3:19 AM PT (Recommended): Releases carry on by themselves.",
+        "Retry now: Try Opus 5.6 again, for example after adding credits.",
+      ];
+      const atSoon = (model: string, time = "5:19 AM PT") => [
+        `At ${time}, switch to ${model}, high (Recommended): If it has no room then, I ask again.`,
+        "Wait until Dec 24, 3:19 AM PT: Releases carry on by themselves.",
+        asToday[1],
+      ];
+      for (const [name, resetAt, quota, options, rm] of [
+        [
+          "59 minutes are worth waiting for",
+          OPENED_MS + 59 * MIN,
+          {},
+          [
+            "Wait until 4:18 AM PT (Recommended): Releases carry on by themselves.",
+            "Switch to Fable 5.2, high: ",
+            "Switch to GPT-6.3 Astra, high: ",
+            asToday[1],
+          ],
+        ],
+        [
+          "61 minutes are not",
+          OPENED_MS + 61 * MIN,
+          {},
+          [
+            "Switch to Fable 5.2, high (Recommended): ",
+            "Wait until 4:20 AM PT: Releases carry on by themselves.",
+            "Switch to GPT-6.3 Astra, high: ",
+            asToday[1],
+          ],
+        ],
+        [
+          "nobody knows the reset, and T3 does not resume that",
+          null,
+          { fable: [soon] },
+          [
+            "Switch to GPT-6.3 Astra, high (Recommended): ",
+            "Wait for reset: I ask again tomorrow.",
+            asToday[1],
+          ],
+        ],
+        [
+          "the first to return",
+          inFiveDays,
+          { fable: [soon + HOUR], astra: [soon] },
+          atSoon("GPT-6.3 Astra"),
+        ],
+        [
+          "usual order on a tie, and sooner than a reset nobody knows",
+          null,
+          { fable: [soon], astra: [soon] },
+          [atSoon("Fable 5.2")[0], "Wait for reset: I ask again tomorrow.", asToday[1]],
+        ],
+        [
+          "a model returns after its last limit, not its first",
+          inFiveDays,
+          { fable: [null], astra: [soon + HOUR], neon: [soon, inFiveDays] },
+          atSoon("GPT-6.3 Astra", "6:19 AM PT"),
+        ],
+        [
+          "returns less than an hour sooner",
+          inFiveDays,
+          { fable: [inFiveDays - 59 * MIN], astra: [null] },
+          asToday,
+        ],
+        [
+          "nothing returns, and nobody knows the reset",
+          null,
+          { fable: [null], astra: [null] },
+          ["Wait for reset (Recommended): I ask again tomorrow.", asToday[1]],
+        ],
+        [
+          "an error stop",
+          null,
+          { fable: [soon] },
+          [
+            "Retry now (Recommended): Start Opus 5.6 again.",
+            "Switch to GPT-6.3 Astra, high: ",
+            "Got it: Close this question without starting anything.",
+          ],
+          { lastErrorClass: "provider_error" },
+        ],
+      ] as ReadonlyArray<
+        [string, number | null, Quota, ReadonlyArray<string>, Partial<OrchestrationV2ThreadShell>?]
+      >) {
+        const { question } = yield* stoppedCard({ resetAt, quota, ...(rm && { rm }) });
+        const shown = (yield* question).options.map((o) => `${o.label}: ${o.description}`);
+        expect([name, ...shown]).toEqual([name, ...options]);
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("waits for the account pool as T3 does, and retries when it has room (AI-928)", () =>
+    Effect.gen(function* () {
+      const reset = OPENED_MS + 30 * MIN;
+      const pool = yield* withClaudePool({ exhaustedUntil: { c1: OPENED_MS + 5 * HOUR } });
+      const used = yield* stoppedCard({ resetAt: reset, quota: { astra: [reset] } });
+      // Fable shares the used-up login.
+      expect((yield* used.card)?.options).toEqual([
+        "At 3:49 AM PT, switch to GPT-6.3 Astra, high (Recommended)",
+        "Wait until 8:19 AM PT",
+        "Retry now",
+      ]);
+      yield* used.answer("Wait until 8:19 AM PT");
+      yield* TestClock.setTime(OPENED_MS + 4 * HOUR);
+      yield* used.sweep;
+      expect(yield* used.card).toBeUndefined();
+
+      // A login was added. The old reset is still days away.
+      NodeFS.writeFileSync(NodePath.join(pool, "state.json"), "{}");
+      resetClaudeAccountState();
+      const free = yield* stoppedCard({ resetAt: OPENED_MS + 5 * 24 * HOUR, quota: {} });
+      const { question, options } = yield* free.question;
+      expect(question).toContain("Opus 5.6 hit its usage limit but has room again.");
+      expect(options.map(({ label }) => label)).toEqual([
+        "Retry now (Recommended)",
+        "Wait until Dec 24, 3:19 AM PT",
+        "Switch to Fable 5.2, high",
+        "Switch to GPT-6.3 Astra, high",
+      ]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  describe("a switch picked for later (AI-928)", () => {
+    const AT = OPENED_MS + 2 * HOUR;
+    /** After the time itself: the switch never comes before the reset. */
+    const DUE = AT + 2 * MIN;
+    const PICK = "At 5:19 AM PT, switch to Fable 5.2, high";
+    const waiting = () =>
+      stoppedCard({
+        resetAt: OPENED_MS + 5 * 24 * HOUR,
+        quota: { fable: [AT], astra: [AT + HOUR] },
+      });
+    const FABLE = { instanceId: "claudeAgent", model: "claude-fable-5-2" };
+
+    it.effect("runs once at its time, with the note, also after a failed send", () =>
+      Effect.gen(function* () {
+        const { h, sweep, card, question, answer } = yield* waiting();
+        expect((yield* question).brief).toContain(
+          "No usual model has room now, but Fable 5.2 is due back at 5:19 AM PT, and its room is checked again then.",
+        );
+        const requestId = yield* answer(`${PICK} (Recommended)\n\nShip #7147 first.`);
+        // Sent again by another window.
+        yield* answer(PICK, requestId);
+        yield* TestClock.setTime(AT - MIN);
+        yield* sweep;
+        expect(yield* card).toBeUndefined();
+        expect([h.switches, h.delivered]).toEqual([[], []]);
+
+        // A message from another thread started a run that failed on the same limit.
+        h.setRm({
+          status: "running",
+          activeRunId: "run:handoff" as never,
+          latestRunId: "run:handoff" as never,
+          latestRunRequestedAt: DateTime.makeUnsafe(DUE - 1_000),
+        });
+        yield* TestClock.setTime(DUE);
+        yield* sweep;
+        h.setRm({ status: "failed", activeRunId: null });
+        h.broken.deliver = true;
+        yield* sweep;
+        expect([h.switches.length, h.delivered]).toEqual([1, []]);
+        h.broken.deliver = false;
+        yield* TestClock.adjust(2 * MIN);
+        yield* sweep;
+        yield* sweep;
+        expect(h.switches.at(-1)).toMatchObject({ moveQueued: true, modelSelection: FABLE });
+        expect(h.delivered.map(({ text }) => text)).toEqual([
+          expect.stringMatching(
+            /^You were switched to Fable 5\.2, high because Opus 5\.6 hit its usage limit\.[^]*Ship #7147 first\.$/,
+          ),
+        ]);
+        expect(yield* card).toBeUndefined();
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect("asks again when the model has no room then, or the send keeps failing", () =>
+      Effect.gen(function* () {
+        const full = yield* waiting();
+        const requestId = yield* full.answer(PICK);
+        full.world.quota = { opus: [null], fable: [AT + 24 * HOUR], astra: [AT + HOUR] };
+        yield* TestClock.setTime(DUE);
+        yield* full.sweep;
+        const again = yield* full.card;
+        expect(again?.title).toContain("Fable 5.2 is used up until Dec 20, 5:19 AM PT.");
+        expect(again?.requestId).not.toBe(requestId);
+        expect(again?.createdAt).toBe(isoOf(DUE));
+        expect(again?.options).toContain(
+          "At 6:19 AM PT, switch to GPT-6.3 Astra, high (Recommended)",
+        );
+        yield* TestClock.adjust(2 * HOUR);
+        yield* full.sweep;
+        expect([full.h.switches, full.h.delivered]).toEqual([[], []]);
+
+        const stuck = yield* waiting();
+        yield* stuck.answer(PICK);
+        stuck.h.broken.deliver = true;
+        yield* TestClock.setTime(DUE);
+        yield* stuck.sweep;
+        expect(yield* stuck.card).toBeUndefined();
+        yield* TestClock.adjust(15 * MIN);
+        yield* stuck.sweep;
+        expect((yield* stuck.card)?.title).toContain(
+          "The switch to Fable 5.2, high did not go through.",
+        );
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect("is dropped when the release manager works, was moved, or nothing waits", () =>
+      Effect.gen(function* () {
+        const again = (rm: Partial<OrchestrationV2ThreadShell>) => ({
+          ...rm,
+          lastErrorClass: "usage_limit" as const,
+          status: "failed" as const,
+        });
+        for (const [name, change, undo] of [
+          [
+            "works",
+            ({ setRm }) => setRm({ status: "completed", lastErrorClass: null }),
+            ({ setRm }) => setRm(again({})),
+          ],
+          [
+            "moved",
+            ({ setRm }) =>
+              setRm({
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("codex"),
+                  model: "gpt-6.2-sol",
+                },
+              }),
+            () => {},
+          ],
+          [
+            "nothing waits",
+            ({ setQueue }) => setQueue([makeQueueRow(7146, "held")]),
+            ({ setQueue }) => setQueue([makeQueueRow(7146)]),
+          ],
+        ] as ReadonlyArray<
+          [
+            string,
+            (h: ReturnType<typeof makeEnvHarness>) => void,
+            (h: ReturnType<typeof makeEnvHarness>) => void,
+          ]
+        >) {
+          const { h, sweep, card, answer } = yield* waiting();
+          yield* answer(PICK);
+          change(h);
+          yield* TestClock.adjust(2 * MIN);
+          yield* sweep;
+          undo(h);
+          yield* TestClock.adjust(2 * MIN);
+          yield* sweep;
+          yield* TestClock.setTime(DUE);
+          yield* sweep;
+          const sent = h.delivered.filter(({ createdBy }) => createdBy === "user");
+          expect([name, h.switches, sent]).toEqual([name, [], []]);
+          // It is stopped again, or still, so the user is asked.
+          expect([name, (yield* card)?.kind]).toEqual([name, "question"]);
+        }
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect("is for the card's own option; anything else counts as before", () =>
+      Effect.gen(function* () {
+        const { h, world, card, answer } = yield* waiting();
+        const reason = Effect.map(card, (open) => String(open?.title).split(" Releases on")[0]);
+        const old = yield* answer("Hold #7146.");
+        expect(yield* reason).toContain("Your note is saved.");
+        yield* answer(PICK, old);
+        expect(yield* reason).toContain("Your answer came after this question had changed");
+        yield* answer("Should we switch to Fable at 5?");
+        expect(yield* reason).toContain("not clearly a switch to one model");
+        // The time on the card is no longer true.
+        world.quota = { opus: [null], fable: [AT + 24 * HOUR], astra: [AT] };
+        yield* answer(PICK);
+        expect(yield* reason).toBe(
+          "Fable 5.2 is used up until Dec 20, 5:19 AM PT. Nothing was switched.",
+        );
+        world.quota = { opus: [null], fable: [null], astra: [AT] };
+        expect(h.switches).toEqual([]);
+        yield* answer("Switch to sol");
+        expect(h.switches.at(-1)?.modelSelection.model).toBe("gpt-6.2-sol");
+
+        // It has room by the time the answer arrives.
+        const early = yield* waiting();
+        early.world.quota = {};
+        yield* early.answer(`${PICK} (Recommended)`);
+        expect(early.h.switches.at(-1)?.modelSelection).toMatchObject(FABLE);
+        expect(early.h.delivered).toHaveLength(1);
+      }).pipe(Effect.provide(TestClock.layer())),
+    );
+  });
 
   it.effect("reads a switch only from one clear command", () =>
     Effect.gen(function* () {

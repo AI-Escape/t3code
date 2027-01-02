@@ -507,6 +507,13 @@ of the 29 waiting messages named that model themselves, and moving the thread al
 - **The card lists only models with known quota; a typed name may also be unknown.** What T3 reports for
   Gemini has no quota, because t4's clients do not give it the Google login, so the dashboard's own
   reading is used.
+- **The card recommends what gets releases moving soonest (AI-928).** It recommended waiting however long,
+  and six PRs would have waited five days while another model was due back in 45 minutes. Waiting stays
+  the recommendation for up to an hour. How long it takes is the later of the thread's reset and its
+  account pool, because T3 resumes only when both are over.
+- **A switch at a later time is the user's pick, never the card's.** It is saved with the card and takes
+  the steps of an answer at that time, so a model that has no room then is a new question, not a wait
+  nobody asked for. Whoever moves the release manager before that, or gets it going, ends it.
 
 ## A release manager reads what waits together (AI-901)
 
