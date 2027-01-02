@@ -8645,7 +8645,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ) {
               // The work ended, so only its wake is owed; nobody has to act any more.
               const { needsUserAction: _ended, ...owed } = task;
-              tasks.push(owed);
+              tasks.push({ ...owed, ended: true });
             }
           }
           // A background subagent's notice reaches the agent only through the continuation it
@@ -8666,6 +8666,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               tasks.push({
                 taskId: entry.task_id,
                 kind: "background_task",
+                ended: true,
                 ...(registered.task.title ? { description: registered.task.title } : {}),
               });
             }
