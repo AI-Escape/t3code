@@ -1542,7 +1542,11 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
           testsNotice,
           ...(otherCommand
             ? [
-                Story.runs(child, [...earlier.map(() => "completed" as const), "completed", "failed"]),
+                Story.runs(child, [
+                  ...earlier.map(() => "completed" as const),
+                  "completed",
+                  "failed",
+                ]),
                 told(...earlier),
                 commands("ended", "ended"),
                 notice("BUILD ENDED"),
