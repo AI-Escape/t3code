@@ -132,6 +132,18 @@ export interface StartedMockSessionAgent {
    * round, the bundle or a `PUT /fs/write` land on mserv with their arrival time. Returns their paths.
    */
   readonly syncArtifacts: (mservHomeDir: string) => ReadonlyArray<string>;
+  /**
+   * What one 10-second round of the real agent posts from `~/private`: each file whose content is new
+   * since the last round or the start bundle. The list of sent files is in RAM, so a reboot clears it.
+   */
+  readonly takeUnsentPrivate: () => ReadonlyArray<{
+    readonly boxId: string;
+    readonly relPath: string;
+    readonly sha256: string;
+    readonly contentB64: string;
+    readonly mode: number;
+    readonly mtimeMs: number;
+  }>;
   readonly simulateReboot: (opts?: {
     readonly uptimeMs?: number;
     readonly rotateBootId?: boolean;
@@ -322,6 +334,21 @@ export async function startMockSessionAgent(
 
   const artifactsDir = mapPath(input.fsRoot, "/home/max/artifacts");
   const sentArtifacts = new Map<string, string>();
+  const privateDir = mapPath(state.fsRoot, "/home/max/private");
+  const sentPrivate = new Map<string, string>();
+  const takeUnsentPrivate: StartedMockSessionAgent["takeUnsentPrivate"] = () =>
+    listFiles(privateDir).flatMap((relPath) => {
+      const full = NodePath.join(privateDir, relPath);
+      const bytes = NodeFS.readFileSync(full);
+      const digest = sha256(bytes);
+      if (sentPrivate.get(relPath) === digest) return [];
+      sentPrivate.set(relPath, digest);
+      const { mode, mtimeMs } = NodeFS.statSync(full);
+      const contentB64 = bytes.toString("base64");
+      return [
+        { boxId: state.boxId, relPath, sha256: digest, contentB64, mode: mode & 0o777, mtimeMs },
+      ];
+    });
   const recordSentArtifact = (rel: string) => {
     const full = NodePath.join(artifactsDir, rel);
     if (NodeFS.statSync(full).size > MAX_SYNCED_ARTIFACT_BYTES) return;
@@ -401,10 +428,8 @@ export async function startMockSessionAgent(
           state.codexLoginEqualAt = DateTime.formatIso(DateTime.nowUnsafe());
         }
         if (body.privateBundleB64) {
-          unpackPrivateBundleToDir(
-            body.privateBundleB64,
-            mapPath(state.fsRoot, "/home/max/private"),
-          );
+          unpackPrivateBundleToDir(body.privateBundleB64, privateDir);
+          takeUnsentPrivate();
         }
         if (body.artifactsBundleB64) {
           const archive = Buffer.from(body.artifactsBundleB64, "base64");
@@ -966,8 +991,7 @@ export async function startMockSessionAgent(
     port: address.port,
     state,
     writePrivateFile: (relPath, content, opts) => {
-      const privateRoot = mapPath(state.fsRoot, "/home/max/private");
-      const fullPath = NodePath.join(privateRoot, relPath);
+      const fullPath = NodePath.join(privateDir, relPath);
       NodeFS.mkdirSync(NodePath.dirname(fullPath), { recursive: true, mode: 0o700 });
       const fileMode = opts?.mode ?? 0o600;
       NodeFS.writeFileSync(fullPath, content, { mode: fileMode });
@@ -999,7 +1023,9 @@ export async function startMockSessionAgent(
         NodeFS.writeFileSync(dest, NodeFS.readFileSync(full));
         return true;
       }),
+    takeUnsentPrivate,
     simulateReboot: (opts) => {
+      sentPrivate.clear();
       state.bootstrapped = false;
       state.codexLoginEqualAt = null;
       if (opts?.rotateBootId !== false) {

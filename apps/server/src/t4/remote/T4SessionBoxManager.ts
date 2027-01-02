@@ -741,6 +741,8 @@ const MAX_ARTIFACTS_RESTORE_FILES = 5_000;
 // Each try packs and throws away an archive of up to the whole budget while a thread waits.
 const ARTIFACTS_BUNDLE_SPLIT_TRIES = 6;
 const PRIVATE_RESTORE_WAIT_MS = 45_000;
+// A box sends all its files one after the other, so one line can name them together.
+const PRIVATE_KEPT_LOG_DELAY_MS = 60_000;
 const MAX_PERSISTED_STAGED_ARTIFACTS = 200;
 const MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS = 200;
 const MAX_PERSISTED_STAGED_REQUEST_SECRETS = 200;
@@ -3660,6 +3662,18 @@ function parseJsonObjectResult(raw: string):
  */
 type BootstrapDisk = "new" | "checked" | "unchecked";
 
+/**
+ * A box forgets what it sent when its power goes, so after a start on its own disk it sends all of
+ * `~/private` again, each file with its own time. Only the first content of a path is such a copy;
+ * the next one is a change made on the box, also when `cp -p` gave it an old time.
+ */
+interface PrivateResend {
+  /** The hash of the first content per path, or null once the box sent another. */
+  readonly firstSha: Map<string, string | null>;
+  /** Files mserv had newer, for the log. */
+  kept: Set<string>;
+}
+
 /** How many files from the front fit `maxBytes` in a tar even if none of them compresses. */
 function countFittingUncompressed(files: ReadonlyArray<HomeFileEntry>, maxBytes: number): number {
   let bytes = 0;
@@ -4149,6 +4163,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     { readonly failures: number; readonly notBeforeMs: number }
   >();
   const restoringPrivateBoxes = new Set<string>();
+  // Kept through a stop: a box still sends files while it shuts down.
+  const privateResends = new Map<string, PrivateResend>();
   const restoringArtifactBoxes = new Set<string>();
   const linkedPullsInFlight = new Set<string>();
   const inFlightWakes = new Map<string, InFlightWake>();
@@ -6140,6 +6156,27 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     return { ok: true, path: destPath, size: bytes.byteLength } as const;
   });
 
+  const noteKeptPrivate = (boxId: string, resend: PrivateResend, rel: string) => {
+    const isWaitingForLog = resend.kept.size > 0;
+    resend.kept.add(rel);
+    if (isWaitingForLog) return Effect.void;
+    return Effect.sleep(PRIVATE_KEPT_LOG_DELAY_MS).pipe(
+      Effect.andThen(
+        Effect.suspend(() => {
+          const names = [...resend.kept];
+          resend.kept = new Set();
+          return Effect.logInfo("t4 session box sent older ~/private files again; mserv's stay", {
+            boxId,
+            count: names.length,
+            names: names.slice(0, 20),
+          });
+        }),
+      ),
+      Effect.forkIn(managerScope),
+      Effect.asVoid,
+    );
+  };
+
   const syncPrivateFromBox: T4SessionBoxManager["Service"]["syncPrivateFromBox"] = Effect.fn(
     "T4SessionBoxManager.syncPrivateFromBox",
   )(function* (input) {
@@ -6173,11 +6210,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         reason: `sha256 mismatch (expected ${input.sha256}, got ${actualSha})`,
       });
     }
+    const resend = privateResends.get(input.boxId);
+    const firstSha = resend?.firstSha.get(normRel);
+    // The same content again: the box missed the answer.
+    const isResent = resend !== undefined && (firstSha === undefined || firstSha === actualSha);
+    resend?.firstSha.set(normRel, isResent ? actualSha : null);
     const outcome = yield* copyForRequest({
       try: (signal) =>
         writeHomeFile(PRIVATE_FOLDER, homeDir, normRel, bytes, actualSha, {
           mode: input.mode,
           mtimeMs: input.mtimeMs,
+          keepNewer: isResent,
           signal,
         }),
       catch: (cause) =>
@@ -6196,6 +6239,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         ...(outcome.cause !== undefined ? { cause: outcome.cause } : {}),
       });
     }
+    // An error would make the box refuse to be saved; `PRIVATE_FOLDER` decides the last copy alike.
+    if (outcome.kept && resend !== undefined) yield* noteKeptPrivate(input.boxId, resend, normRel);
     return { ok: true, path: outcome.path, size: outcome.size } as const;
   });
 
@@ -7613,6 +7658,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     verifiedBootstrapByBox.delete(current.boxId);
     consecutiveSecretSyncFailures.delete(current.boxId);
     pendingCredentialRetryByBox.delete(current.boxId);
+    privateResends.delete(current.boxId);
     clearStagedUploadCacheForBox(current.boxId);
     yield* withBoxMetaLock(
       current.boxId,
@@ -7969,6 +8015,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           pendingCredentialRetryByBox.delete(box.boxId);
           bootstrapCompletionsByBox.delete(box.boxId);
           defaultsSyncByBox.delete(box.boxId);
+          privateResends.delete(box.boxId);
           sessionMetadataByThread.delete(box.threadId);
           clearStagedUploadCacheForBox(box.boxId);
           const members = attachedThreadsByBox.get(box.boxId);
@@ -9147,7 +9194,18 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     if (files.length === 0 || restoringPrivateBoxes.has(box.boxId)) return;
     restoringPrivateBoxes.add(box.boxId);
     yield* Effect.tryPromise({
-      try: (signal) => restorePrivateFiles({ target, homeDir, files, signal }),
+      try: (signal) =>
+        restorePrivateFiles({
+          target,
+          homeDir,
+          files,
+          // The box sends these back in its next round, and that is not a change made on it either.
+          onPlacing: (rels) => {
+            const resend = privateResends.get(box.boxId);
+            for (const rel of rels) resend?.firstSha.delete(rel);
+          },
+          signal,
+        }),
       catch: (cause) =>
         new T4SessionBoxError({
           operation: "private-restore",
@@ -9536,6 +9594,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       .getPreviewPortByBoxId(box.boxId)
       .pipe(Effect.orElseSucceed(() => null));
 
+    // The box can send as soon as it has its token.
+    if (opts.disk === "new") privateResends.delete(box.boxId);
+    else privateResends.set(box.boxId, { firstSha: new Map(), kept: new Set() });
     yield* Effect.tryPromise({
       try: () =>
         agentBootstrap(target, {

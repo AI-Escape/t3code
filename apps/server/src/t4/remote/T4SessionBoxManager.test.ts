@@ -14163,6 +14163,126 @@ if (id === "i-camel") {
       }),
   );
 
+  it.effect.each(["checked", "checked, not listed", "unchecked", "new"] as const)(
+    "keeps another session's newer ~/private file when a started box sends all its files again: %s disk (AI-895)",
+    (disk) => {
+      const keptLines: Array<unknown> = [];
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const boxId = "box-895-again";
+        const bootstrapped = Promise.withResolvers<void>();
+        const firstRoundSent = Promise.withResolvers<void>();
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent"),
+              onBootstrap: () => {
+                bootstrapped.resolve();
+                return firstRoundSent.promise;
+              },
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set(boxId, agent);
+        const folder = NodePath.join(f.homeDir, "private/AI-895");
+        const textOnMserv = (name: string) =>
+          NodeFS.readFileSync(NodePath.join(folder, name), "utf8");
+        const writeOnMserv = (name: string, text: string, aheadMs: number) => {
+          NodeFS.mkdirSync(folder, { recursive: true });
+          const at = (BASE_TIME_MS + aheadMs) / 1000;
+          NodeFS.writeFileSync(NodePath.join(folder, name), text);
+          NodeFS.utimesSync(NodePath.join(folder, name), at, at);
+        };
+        const writeOnBox = (name: string, text: string, aheadMs: number) =>
+          agent.writePrivateFile(`AI-895/${name}`, text, { mtimeMs: BASE_TIME_MS + aheadMs });
+        const textOnBox = (name: string) =>
+          NodeFS.readFileSync(NodePath.join(f.tmp, "agent/home/max/private/AI-895", name), "utf8");
+
+        writeOnMserv("plan.md", "the other session's", 60_000);
+        writeOnMserv("report.md", "old", -60_000);
+        if (disk !== "new") {
+          writeOnBox("plan.md", "old", 0);
+          writeOnBox("report.md", "this session's", 0);
+        }
+        if (disk === "checked, not listed") {
+          agent.state.failFsListPaths.add("/home/max/private/AI-895");
+        }
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          yield* store.upsertBox(
+            makeBoxRow({
+              boxId,
+              threadId: "t-895-again",
+              worktreePath: "/t3/worktrees/ai-895",
+              branch: "fix/ai-895",
+              instanceId: disk === "new" ? null : "i-895-again",
+              pricingMode: "on-demand",
+              state: disk === "new" ? "hibernated" : "stopped",
+              sessionMetadataJson: disk.startsWith("checked")
+                ? JSON.stringify({ homeFoldersCopied: true })
+                : null,
+              lastActiveAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            }),
+          );
+          const start = yield* Effect.forkChild(mgr.ensureBoxReady(boxId));
+          yield* Effect.promise(() => bootstrapped.promise);
+          const firstRound = agent.takeUnsentPrivate();
+          expect(firstRound).toHaveLength(disk === "new" ? 0 : 2);
+          yield* Effect.forEach(firstRound, mgr.syncPrivateFromBox);
+          // A box that missed the answer sends the same files once more.
+          yield* Effect.forEach(firstRound, mgr.syncPrivateFromBox);
+          expect(textOnMserv("plan.md")).toBe("the other session's");
+          expect(textOnMserv("report.md")).toBe(disk === "new" ? "old" : "this session's");
+          firstRoundSent.resolve();
+          expect((yield* Fiber.join(start)).box.state).toBe("running");
+          expect(textOnBox("plan.md")).toBe(
+            disk === "checked" || disk === "new" ? "the other session's" : "old",
+          );
+
+          // The box sends back what T3 just put there; the other session went on writing.
+          writeOnMserv("plan.md", "the other session's next", 120_000);
+          yield* Effect.forEach(agent.takeUnsentPrivate(), mgr.syncPrivateFromBox);
+          expect(textOnMserv("plan.md")).toBe("the other session's next");
+
+          // A file put back with its old time is a change this session made.
+          for (const name of ["plan.md", "report.md"]) writeOnBox(name, "put back", -3_600_000);
+          yield* Effect.forEach(agent.takeUnsentPrivate(), mgr.syncPrivateFromBox);
+          expect(textOnMserv("plan.md")).toBe("put back");
+          expect(textOnMserv("report.md")).toBe("put back");
+
+          yield* TestClock.adjust("1 minute");
+          expect(keptLines).toEqual(
+            disk === "new" ? [] : [{ boxId, count: 1, names: ["AI-895/plan.md"] }],
+          );
+        }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
+      }).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => {
+              const [text, details] = Array.isArray(message) ? message : [message];
+              if (String(text).startsWith("t4 session box sent older ~/private files")) {
+                keptLines.push(details);
+              }
+            }),
+          ]),
+        ),
+      );
+    },
+  );
+
   it.effect(
     "gives a new disk an issue folder over the bundle budget, carries on after a stop, and copies linked files while the box runs (AI-819)",
     () =>
