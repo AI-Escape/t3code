@@ -256,7 +256,7 @@ function launchInput(options: {
   };
 }
 
-const preparationSettled = (threadId: ThreadId) =>
+const preparationSettled = (threadId: ThreadId, afterSequence = 0) =>
   Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
     const initial = yield* threads.getThreadProjection(threadId);
@@ -269,7 +269,7 @@ const preparationSettled = (threadId: ThreadId) =>
     ) {
       return initial;
     }
-    yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+    yield* threads.streamStoredEventsFrom({ threadId, afterSequence }).pipe(
       Stream.filter((stored) => {
         if (stored.event.type !== "run.updated") return false;
         const status = stored.event.payload.status;
@@ -1365,8 +1365,11 @@ it.live.each(["empty", "not ended", "with its worktree", "without its worktree"]
             );
             assert.equal(boxes.length, 1);
             state.mayEnd = true;
-            yield* launches.retryPreparation({ ...run!, commandId: CommandId.make("retry-box") });
-            return yield* preparationSettled(threadId);
+            const retried = yield* launches.retryPreparation({
+              ...run!,
+              commandId: CommandId.make("retry-box"),
+            });
+            return yield* preparationSettled(threadId, retried.sequence);
           }),
         );
         assert.equal(settled.runs[0]?.status, "starting");
