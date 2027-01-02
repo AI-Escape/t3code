@@ -39,6 +39,10 @@ const DEFAULT_EFFORT = "high";
 /** An older reading says nothing about now. */
 const USAGE_FRESH_MS = 60 * 60_000;
 const GEMINI_CACHE_MS = 60_000;
+/** A reading that fails leaves the last one in use for so long. */
+const GEMINI_KEPT_MS = 10 * 60_000;
+/** The dashboard finishes a read that took too long here, and has it ready by then. */
+const GEMINI_RETRY_MS = 5_000;
 
 export type RmCapacity =
   | { readonly state: "free" | "unknown" }
@@ -133,18 +137,26 @@ const GeminiStatus = Schema.Struct({
 });
 type GeminiStatus = typeof GeminiStatus.Type;
 
-let geminiCache: { readonly at: number; readonly status: GeminiStatus | null } | null = null;
+/** When its own read fails, the dashboard answers without any quota. */
+const saysSomething = ({ signedIn, groups }: GeminiStatus): boolean =>
+  signedIn === false || (groups ?? []).length > 0;
+
+let geminiReading: { readonly at: number; readonly status: GeminiStatus } | null = null;
+let geminiMissedAt = -Infinity;
 
 /**
  * Gemini's quota as the t4 dashboard reads it. T3 reads that only with access to the Google login,
- * which t4's clients do not give it. Null when the dashboard doesn't answer.
+ * which t4's clients do not give it. Null when the dashboard has not answered for a while.
  */
 const geminiStatus = Effect.fn("t4.rmModels.geminiStatus")(function* (env: NodeJS.ProcessEnv) {
-  const now = yield* Clock.currentTimeMillis;
-  if (geminiCache !== null && now - geminiCache.at < GEMINI_CACHE_MS) return geminiCache.status;
   const configured = env.T4_UI_URL?.trim().replace(/\/+$/, "");
   const client = yield* Effect.serviceOption(HttpClient.HttpClient);
   if (!configured || Option.isNone(client)) return null;
+  const now = yield* Clock.currentTimeMillis;
+  const last = geminiReading;
+  if (last !== null && now - last.at < GEMINI_CACHE_MS) return last.status;
+  const kept = last !== null && now - last.at < GEMINI_KEPT_MS ? last.status : null;
+  if (now - geminiMissedAt < GEMINI_RETRY_MS) return kept;
   const isLoopback = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])/i.test(configured);
   let status: GeminiStatus | null = null;
   // The dashboard's name inside Docker answers in milliseconds; its public address is for the rest.
@@ -152,12 +164,18 @@ const geminiStatus = Effect.fn("t4.rmModels.geminiStatus")(function* (env: NodeJ
     status = yield* client.value.get(`${base}/api/antigravity`).pipe(
       Effect.flatMap(HttpClientResponse.filterStatusOk),
       Effect.flatMap(HttpClientResponse.schemaBodyJson(GeminiStatus)),
+      Effect.filterOrFail(saysSomething, () => "no quota in it"),
       Effect.timeout(Duration.millis(1500)),
       Effect.orElseSucceed(() => null),
     );
     if (status !== null) break;
   }
-  geminiCache = { at: now, status };
+  const readAt = yield* Clock.currentTimeMillis;
+  if (status === null) {
+    geminiMissedAt = readAt;
+    return kept;
+  }
+  geminiReading = { at: readAt, status };
   return status;
 });
 

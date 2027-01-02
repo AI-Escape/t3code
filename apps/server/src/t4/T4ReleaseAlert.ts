@@ -643,7 +643,7 @@ const buildAlertCardContent = (input: {
     switches.length > 0
       ? "Pick a model or type its name to carry on now with everything that waits."
       : returning !== null
-        ? `No usual model has room now. ${returning.model.name} is back first. You can also type another model's name.`
+        ? `No usual model has known quota left. ${returning.model.name} is back first. You can also type another model's name.`
         : "No usual model has known quota left. You can still type another model's name.",
     "",
     ":::details Waiting PRs & status",

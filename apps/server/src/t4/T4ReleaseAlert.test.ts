@@ -20,9 +20,11 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as HttpRouter from "effect/http/HttpRouter";
 
 import { EnvironmentAuth } from "../auth/EnvironmentAuth.ts";
@@ -1277,6 +1279,58 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
+  // On January 2 the dashboard's first answer took 3.3 seconds, the next ones 5 ms. Neon had 99% left.
+  it.effect("a reading of Gemini's quota that fails hides Neon for seconds only (AI-928)", () =>
+    Effect.gen(function* () {
+      const quota = (groups: ReadonlyArray<unknown>) =>
+        Effect.succeed(Response.json({ signedIn: true, groups }));
+      const answers = {
+        late: Effect.never,
+        room: quota([
+          { windows: [{ id: "gemini-week", label: "Weekly", usedPercent: 1, resetsAt: null }] },
+        ]),
+        empty: quota([]),
+      };
+      let answer: keyof typeof answers = "late";
+      const layer = Layer.mergeAll(
+        Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed(providersWith({})) }),
+        Layer.succeed(T4Config.T4ServerConfig, LAUNCH_PRESETS),
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.map(
+              Effect.suspend(() => answers[answer]),
+              (response) => HttpClientResponse.fromWeb(request, response),
+            ),
+          ),
+        ),
+      );
+      const offersNeon = Effect.gen(function* () {
+        const reading = yield* Effect.forkChild(
+          loadRmModels({
+            projectId: ProjectId.make("proj-1"),
+            current: "claude-opus-5-6",
+            env: { T4_UI_URL: "http://127.0.0.1:7040" },
+          }).pipe(Effect.provide(layer)),
+        );
+        yield* TestClock.adjust(1_500);
+        return (yield* Fiber.join(reading)).offered.some((model) => model.name === "Neon 4");
+      });
+      yield* TestClock.setTime(BASE_MS);
+      for (const [next, after, offered] of [
+        ["late", 0, false],
+        ["room", 5_000, true],
+        ["late", 2 * MIN, true],
+        ["empty", 2 * MIN, true],
+        ["late", 7 * MIN, false],
+      ] as const) {
+        answer = next;
+        yield* TestClock.adjust(after);
+        expect([next, after, yield* offersNeon]).toEqual([next, after, offered]);
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   describe("a switch picked for later (AI-928)", () => {
     const AT = OPENED_MS + 2 * HOUR;
     /** After the time itself: the switch never comes before the reset. */
@@ -1293,7 +1347,7 @@ describe("T4ReleaseAlert + T4ReleaseGuard + T4Http (AI-556)", () => {
       Effect.gen(function* () {
         const { h, sweep, card, question, answer } = yield* waiting();
         expect((yield* question).brief).toContain(
-          "No usual model has room now. Fable 5.2 is back first. You can also type another model's name.",
+          "No usual model has known quota left. Fable 5.2 is back first. You can also type another model's name.",
         );
         const requestId = yield* answer(`${PICK} (Recommended)\n\nShip #7147 first.`);
         // Sent again by another window.
