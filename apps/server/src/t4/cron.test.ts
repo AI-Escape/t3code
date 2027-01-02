@@ -5,7 +5,7 @@ import * as Schema from "effect/Schema";
 
 import { nextScheduledRunAt } from "../scheduledTasks/Schedule.ts";
 import { nextCronRunAt, parseCron } from "./cron.ts";
-import { wakePrompt, wakeRefusal } from "./wakes.ts";
+import { wakeNoteRefusal, wakePrompt, wakeRefusal } from "./wakes.ts";
 
 const encodeSchedule = Schema.encodeSync(ScheduledTaskSchedule);
 
@@ -110,6 +110,15 @@ describe("t4 wake rules", () => {
     assert.match(wakeRefusal({ type: "once", delayMs: 31 * 86_400_000 }, 0, now) ?? "", /30 days/);
     assert.match(wakeRefusal({ type: "interval", everyMs: 60_000 }, 0, now) ?? "", /5 minutes/);
     assert.isUndefined(wakeRefusal({ type: "cron", expression: "0 9 * * *" }, 0, now));
+  });
+  it("accepts a note of ordinary length and refuses one used as storage", () => {
+    assert.isUndefined(wakeNoteRefusal("x".repeat(2665)));
+    assert.isUndefined(wakeNoteRefusal("x".repeat(4000)));
+    for (const length of [4001, 10_000]) {
+      const refusal = wakeNoteRefusal("x".repeat(length)) ?? "";
+      assert.include(refusal, "at most 4000 characters");
+      assert.include(refusal, `this one is ${length}`);
+    }
   });
   it("writes the WAKE header and the recurring reminder", () => {
     const once = wakePrompt({
