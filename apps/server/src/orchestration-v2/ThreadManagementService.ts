@@ -1481,7 +1481,7 @@ const make = Effect.gen(function* () {
           dropped.add(run.id);
       }
       const kept = (runId: RunId | null | undefined) => runId == null || !dropped.has(runId);
-      const records = {
+      const own = {
         ...all,
         runs: all.runs.filter((run) => kept(run.id)),
         messages: all.messages.filter((message) => kept(message.runId)),
@@ -1490,6 +1490,13 @@ const make = Effect.gen(function* () {
           ...thread,
           pendingBackgroundTasks: thread.pendingBackgroundTasks?.filter((task) => kept(task.runId)),
         })),
+      };
+      // t4 fork (AI-856)
+      const records = {
+        ...own,
+        ...(yield* orchestrator
+          .helperOpenWork(input.threadId, own)
+          .pipe(Effect.mapError(loadError))),
       };
       const progress = delegatedTaskProgress(records);
       // A thread rolled back past all its work, with nothing left running, has no answer to wait for.

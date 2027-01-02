@@ -591,12 +591,15 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
       readonly provider?: "codex" | "claudeAgent";
       readonly autoResume?: boolean;
       readonly backgroundWork?: boolean;
+      /** Each helper has a process of its own, as with Claude. */
+      readonly ownProcess?: boolean;
     } = {},
   ) {
     const {
       provider = "codex",
       autoResume = true,
       backgroundWork = false,
+      ownProcess = false,
       ...storyOptions
     } = options;
     const settings = Context.get(
@@ -619,6 +622,9 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
         [provider]: {
           driver: provider,
           ...(backgroundWork ? { hasPendingBackgroundWork: Effect.succeed(true) } : {}),
+          ...(ownProcess
+            ? { capabilities: { sessions: { supportsMultipleProviderThreadsPerSession: false } } }
+            : {}),
         },
       },
     });
@@ -788,6 +794,127 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     }).pipe(atStopTime),
   );
 
+  const waitsForTests = Story.emit(
+    Provider.backgroundTasks(child, [{ taskId: "tests", kind: "command", awaited: true }]),
+  );
+  /** The command ends and its notice queues behind the stop. */
+  const testsEnd = [
+    Story.emit(Provider.backgroundTasks(child, [])),
+    Story.when(
+      Thread.queue(child, "TESTS ENDED", {
+        createdBy: "agent",
+        creationSource: "provider",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "TESTS ENDED",
+        },
+      }),
+    ),
+  ];
+  const DUE_IN_AN_HOUR =
+    /\[failed\]:\nIt stopped at a usage limit\. T3 resumes it by itself at about 8:13 AM PT, and its answer then comes as a new message\./;
+
+  it.effect.each([
+    { task: "its first task", lastWord: "REVIEWED" },
+    { task: "its first task", lastWord: null },
+    { task: "a follow-up", lastWord: "REVIEWED" },
+  ] as const)(
+    "tells its parent at once although $task left a command running, and the answer once (after the notice it says: $lastWord)",
+    ({ task, lastWord }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer({ ownProcess: true, backgroundWork: true });
+        const wait = parentWait();
+        const earlier = task === "a follow-up" ? [/FIRST_ANSWER/] : [];
+        yield* story(
+          ...delegates,
+          ...(task === "a follow-up"
+            ? [
+                ...answers(child, "FIRST_ANSWER"),
+                Story.when(
+                  Thread.send(child, "Check the tests too", {
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    senderThreadId: parent,
+                  }),
+                ),
+                ...Story.turnStarts(child),
+              ]
+            : []),
+          waitsForTests,
+          wait.starts,
+          stops(60),
+          ...wakes(DUE_IN_AN_HOUR),
+          wait.endsWith("failed"),
+          sweep,
+          Story.advance("6 minutes"),
+          ...testsEnd,
+          Story.advance("54 minutes"),
+          told(...earlier, DUE_IN_AN_HOUR),
+          sweep,
+          // After a long stop, T3 puts a note about the time in front.
+          ...Story.turnStarts(child, /Continue where you left off\./),
+          Story.emit(
+            Provider.assistantMessage(child, lastWord === null ? "REVIEWED" : "WAITING FOR TESTS"),
+          ),
+          Story.emit(Provider.turnCompleted(child)),
+          ...Story.turnStarts(child, "TESTS ENDED"),
+          ...(lastWord === null ? [] : [Story.emit(Provider.assistantMessage(child, lastWord))]),
+          Story.emit(Provider.turnCompleted(child)),
+          ...wakes(ANSWER),
+          Story.advance("10 minutes"),
+          told(...earlier, DUE_IN_AN_HOUR, ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([{ running: true }, { running: false }])(
+    "keeps its process after a long stop only for a command that still runs in it: $running",
+    ({ running }) =>
+      Effect.gen(function* () {
+        const { story } = yield* limitServer({ ownProcess: true });
+        yield* story(
+          ...delegates,
+          ...(running ? [waitsForTests] : []),
+          stops(60),
+          ...wakes(DUE_IN_AN_HOUR),
+          Story.projection(child, ({ providerSessions }) =>
+            assert.deepEqual(
+              providerSessions.map(({ status }) => status),
+              running ? ["ready"] : [],
+            ),
+          ),
+        );
+      }).pipe(atStopTime),
+  );
+
+  it.effect.each([{ resumed: true }, { resumed: false }])(
+    "with a notice behind a short stop, tells its parent the answer once (resumed within 5 minutes: $resumed)",
+    ({ resumed }) =>
+      Effect.gen(function* () {
+        const { story, sweep } = yield* limitServer();
+        const due = /\[failed\]:\n.* \(it was due at about 7:14 AM PT\)/;
+        yield* story(
+          ...delegates,
+          waitsForTests,
+          stops(1),
+          ...testsEnd,
+          Story.advance("1 minute"),
+          told(),
+          ...(resumed ? [] : [Story.advance("4 minutes"), ...wakes(due), told(due)]),
+          sweep,
+          sweep,
+          ...Story.turnStarts(child, RESUME),
+          Story.emit(Provider.assistantMessage(child, "WAITING FOR TESTS")),
+          Story.emit(Provider.turnCompleted(child)),
+          ...Story.turnStarts(child, "TESTS ENDED"),
+          ...answers(),
+          Story.advance("10 minutes"),
+          told(...(resumed ? [] : [due]), ANSWER),
+        );
+      }).pipe(atStopTime),
+  );
+
   /** Two accounts. `useUp` marks one of them used up for the next 3 hours. */
   const twoAccounts = Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -922,9 +1049,14 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     }).pipe(atStopTime),
   );
 
-  it.effect.each([{ resumed: true }, { resumed: false }])(
-    "keeps its 5 minutes over a T3 restart (resumed in them: $resumed)",
-    ({ resumed }) =>
+  it.effect.each([
+    { resumed: true, notice: false },
+    { resumed: false, notice: false },
+    { resumed: true, notice: true },
+    { resumed: false, notice: true },
+  ])(
+    "keeps its 5 minutes over a T3 restart (resumed in them: $resumed, a notice waits: $notice)",
+    ({ resumed, notice }) =>
       Effect.gen(function* () {
         const databaseLayer = Layer.succeedContext(
           yield* Layer.build(SqlitePersistence.layerMemory),
@@ -933,8 +1065,10 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
         const before = yield* limitServer({ databaseLayer });
         yield* before.story(
           ...delegates,
+          ...(notice ? [waitsForTests] : []),
           stops(1),
           before.sweep,
+          ...(notice ? testsEnd : []),
           Story.advance("2 minutes"),
           Story.projection(parent, ({ subagents }) => {
             helper = subagents[0]!.childThreadId!;

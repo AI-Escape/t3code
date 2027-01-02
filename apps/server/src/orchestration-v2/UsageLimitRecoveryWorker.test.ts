@@ -251,6 +251,23 @@ describe("limitRecoveryCommand arming", () => {
       resetIn: 30,
       savedLate: 0,
     },
+    // t4 fork (AI-856): a command it waits on still runs.
+    {
+      cancel: "after its limit",
+      cancelStatus: "failed",
+      resumed: false,
+      resetIn: 1,
+      savedLate: 0,
+      command: true,
+    },
+    {
+      cancel: "after its limit",
+      cancelStatus: "failed",
+      resumed: false,
+      resetIn: 30,
+      savedLate: 0,
+      command: true,
+    },
     {
       cancel: "as its limit lands",
       cancelStatus: "cancel_requested",
@@ -264,8 +281,8 @@ describe("limitRecoveryCommand arming", () => {
     // t4 fork (AI-852)
     { cancel: "never", cancelStatus: null, resumed: true, resetIn: 1, savedLate: 6 },
   ] as const)(
-    "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed (limit resets after $resetIn minutes, saved $savedLate minutes late)",
-    ({ cancel, cancelStatus, resumed, resetIn, savedLate }) =>
+    "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed (limit resets after $resetIn minutes, saved $savedLate minutes late, command running: $command)",
+    ({ cancel, cancelStatus, resumed, resetIn, savedLate, ...options }) =>
       Effect.gen(function* () {
         const driver = ProviderDriverKind.make("claudeAgent");
         const instanceId = ProviderInstanceId.make("claudeAgent");
@@ -414,6 +431,19 @@ describe("limitRecoveryCommand arming", () => {
           });
           const now = yield* DateTime.now;
           // t4 fork (AI-856)
+          if ("command" in options) {
+            const commandRuns = yield* watch((event) => event.type === "provider-thread.updated");
+            yield* Queue.offer(child.events, {
+              type: "provider_thread.updated",
+              driver,
+              providerThread: {
+                ...(yield* orchestrator.getThreadProjection(childThreadId)).providerThreads[0]!,
+                pendingBackgroundTasks: [{ taskId: "tests", kind: "command", awaited: true }],
+              },
+              pendingBackgroundWork: true,
+            });
+            yield* Fiber.join(commandRuns);
+          }
           const beforeLimit = yield* eventSink.latestSequence();
           const firstResult = yield* orchestrator.streamDomainEventsFrom(beforeLimit).pipe(
             Stream.filterMap((event) =>
