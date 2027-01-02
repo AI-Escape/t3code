@@ -6662,6 +6662,8 @@ if (op === "launch") {
             "USA-6117/a.csv",
             "usa-6117-b.csv",
           ]);
+          // A new disk is empty, so nobody asks it what it has (AI-895).
+          expect([agent.state.fsListCalls, agent.state.spawns]).toEqual([[], []]);
           // Each look waits for T3's busy thread, and usa-rs has 2,600 folders of other issues (AI-893).
           const homePaths = lookedAt.mock.calls.map(([path]) => String(path));
           expect(homePaths.some((path) => path.includes("6117"))).toBe(true);
@@ -14035,6 +14037,128 @@ if (id === "i-camel") {
           agent.state.failFsListPaths.add("/home/max/artifacts/AI-819");
           yield* mgr.ensureBoxReady(boxId);
           expect(NodeFS.statSync(onBox("plan.json")).size).toBe(21 * mib);
+        }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
+      }),
+  );
+
+  it.effect.each(["checked", "unchecked"] as const)(
+    "starts a stopped box whose session put links and files where mserv has old folders: %s disk (AI-895)",
+    (disk) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* Effect.acquireRelease(
+          Effect.sync(() => makeFixture()),
+          (fixture) => Effect.sync(() => fixture.cleanup()),
+        );
+        const boxId = "box-895";
+        const agent = yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            startMockSessionAgent({
+              boxId,
+              client: "usa-rs",
+              publicKey: f.pair.publicKey,
+              fsRoot: NodePath.join(f.tmp, "agent"),
+            }),
+          ),
+          (started) => Effect.promise(() => started.close()),
+        );
+        f.agentByBoxId.set(boxId, agent);
+        const boxHome = NodePath.join(f.tmp, "agent/home/max");
+        const folders = ["private", "artifacts"] as const;
+        const write = (path: string, text: string, mtimeMs: number) => {
+          NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true });
+          NodeFS.writeFileSync(path, text);
+          NodeFS.utimesSync(path, mtimeMs / 1000, mtimeMs / 1000);
+        };
+        const work = NodePath.join(boxHome, "work/base");
+        write(NodePath.join(work, "own.ts"), "session", BASE_TIME_MS);
+        for (const folder of folders) {
+          const onMserv = (rel: string) => NodePath.join(f.homeDir, folder, "AI-895", rel);
+          const onBox = (rel: string) => NodePath.join(boxHome, folder, "AI-895", rel);
+          for (const rel of ["linked/old.ts", "dangling/old.ts", "file/old.ts", "lacks/new.txt"]) {
+            write(onMserv(rel), "mserv", BASE_TIME_MS);
+          }
+          for (const [rel, aheadMs] of [
+            ["older.txt", -60_000],
+            ["same.txt", 0],
+            ["newer.txt", 60_000],
+          ] as const) {
+            write(onMserv(rel), "mserv", BASE_TIME_MS + aheadMs);
+            write(onBox(rel), "box", BASE_TIME_MS);
+          }
+          NodeFS.symlinkSync(work, onBox("linked"));
+          NodeFS.symlinkSync("gone", onBox("dangling"));
+          NodeFS.writeFileSync(onBox("file"), "box");
+        }
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+        const stoppedBox = makeBoxRow({
+          boxId,
+          threadId: "t-895",
+          worktreePath: "/t3/worktrees/ai-895",
+          branch: "fix/ai-895",
+          instanceId: "i-895",
+          pricingMode: "on-demand",
+          state: "stopped",
+          sessionMetadataJson:
+            disk === "checked" ? JSON.stringify({ homeFoldersCopied: true }) : null,
+          lastActiveAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        const textsOnBox = (folder: string) =>
+          ["lacks/new.txt", "older.txt", "same.txt", "newer.txt"].map((rel) => {
+            const path = NodePath.join(boxHome, folder, "AI-895", rel);
+            return NodeFS.existsSync(path) ? NodeFS.readFileSync(path, "utf8") : null;
+          });
+
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+
+          // A box that cannot list its folders starts too, and keeps its files as they are.
+          yield* store.upsertBox(stoppedBox);
+          for (const folder of folders) {
+            agent.state.failFsListPaths.add(`/home/max/${folder}/AI-895`);
+          }
+          expect((yield* mgr.ensureBoxReady(boxId)).box.state).toBe("running");
+          for (const folder of folders) {
+            expect(textsOnBox(folder)).toEqual([null, "box", "box", "box"]);
+          }
+
+          agent.state.failFsListPaths.clear();
+          agent.simulateReboot();
+          yield* store.upsertBox(stoppedBox);
+          for (const calls of [agent.state.fsListCalls, agent.state.fsStatCalls]) calls.length = 0;
+          agent.state.spawns.length = 0;
+          expect((yield* mgr.ensureBoxReady(boxId)).box.state).toBe("running");
+          const isChecked = disk === "checked";
+          expect(textsOnBox("private")).toEqual([
+            isChecked ? "mserv" : null,
+            "box",
+            "box",
+            isChecked ? "mserv" : "box",
+          ]);
+          expect(textsOnBox("artifacts")).toEqual(
+            isChecked ? ["mserv", "box", "box", "mserv"] : ["mserv", "mserv", "mserv", "mserv"],
+          );
+          for (const folder of folders) {
+            const onBox = (rel: string) => NodePath.join(boxHome, folder, "AI-895", rel);
+            expect(NodeFS.readlinkSync(onBox("linked"))).toBe(work);
+            expect(NodeFS.readlinkSync(onBox("dangling"))).toBe("gone");
+            expect(NodeFS.readFileSync(onBox("file"), "utf8")).toBe("box");
+          }
+          expect(NodeFS.readdirSync(work)).toEqual(["own.ts"]);
+          // One list for each folder: before the box takes commands by folder, then by command.
+          expect(agent.state.fsListCalls.toSorted()).toEqual([
+            "/home/max/artifacts",
+            "/home/max/artifacts/AI-895",
+          ]);
+          expect(agent.state.fsStatCalls).toEqual(
+            isChecked ? ["/home/max/artifacts", "/home/max/private"] : ["/home/max/artifacts"],
+          );
+          expect(agent.state.spawns.map(({ command }) => command)).toEqual(
+            isChecked ? ["bash", "sh"] : [],
+          );
         }).pipe(Effect.provide(buildManagerLayer(f, { healthPollIntervalMs: 10 })));
       }),
   );
