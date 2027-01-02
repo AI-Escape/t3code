@@ -296,6 +296,7 @@ const layerStartupDependencies = (options: {
         Layer.succeed(
           ThreadWorktreeRestore,
           ThreadWorktreeRestore.of({
+            findSessionBox: () => Effect.succeed(null),
             restore: () => Effect.void,
             restoreLeased: () => Effect.void,
             markSetupPending: () => Effect.void,

@@ -43,7 +43,7 @@ import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { RuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
-import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
+import { sessionBoxToWorkOn } from "../t4/remote/sessionBoxConnection.ts";
 
 export const ROLLBACK_FAILED_MESSAGE =
   "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
@@ -326,7 +326,10 @@ export const layer: Layer.Layer<
       const box =
         boxes === null
           ? null
-          : yield* sessionBoxForThread(boxes, { threadId: input.threadId, folder: worktreePath });
+          : yield* sessionBoxToWorkOn(
+              { boxes, projections, projects },
+              { threadId: input.threadId, folder: worktreePath },
+            );
 
       if (boxes !== null && box !== null) {
         yield* ensureProviderCanOpen;

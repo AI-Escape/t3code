@@ -15840,6 +15840,60 @@ if (id === "i-camel") {
     Effect.sync(() => f.cleanup()),
   );
 
+  it.effect(
+    "removes a saved copy after 30 days, but not that of a box opened again during the pass (AI-956)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BASE_TIME_MS);
+        const f = yield* makeFixtureScoped;
+        const aws = { whileAnswering: async () => {} };
+        yield* Effect.gen(function* () {
+          const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+          const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+          const terminatedAt = DateTime.formatIso(
+            DateTime.makeUnsafe(BASE_TIME_MS - 31 * 24 * 3_600_000),
+          );
+          const ended = { state: "terminated", instanceId: null, terminatedAt } as const;
+          const old = { ...boxWithSnapshot(f, "box-old"), ...ended };
+          const reopened = { ...boxWithSnapshot(f, "box-reopened"), ...ended };
+          // The pass asks AWS about a stopped box after it read its own list of boxes.
+          const stopped = {
+            ...boxWithSnapshot(f, "box-stopped"),
+            state: "stopped",
+            pricingMode: "on-demand",
+            stoppedAt: DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS)),
+          } as const;
+          for (const row of [old, reopened, stopped]) yield* store.upsertBox(row);
+          aws.whileAnswering = async () => {
+            await Effect.runPromise(mgr.reopenBox("box-reopened"));
+          };
+
+          expect((yield* mgr.reap()).prunedSnapshots).toBe(1);
+
+          expect(NodeFS.existsSync(old.snapshotPath!)).toBe(false);
+          expect(NodeFS.existsSync(reopened.snapshotPath!)).toBe(true);
+          expect(yield* store.getByBoxId("box-reopened")).toMatchObject({
+            state: "hibernated",
+            terminatedAt: null,
+            snapshotPath: reopened.snapshotPath,
+            lastActiveAt: reopened.lastActiveAt,
+          });
+        }).pipe(
+          Effect.provide(
+            buildManagerLayer(f, {
+              awsDriver: {
+                ...f.awsDriver,
+                describeAll: async () => {
+                  await aws.whileAnswering();
+                  return new Map();
+                },
+              },
+            }),
+          ),
+        );
+      }),
+  );
+
   it.effect("keeps the disk of a box used after its snapshot when T3 crashes right after", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(BASE_TIME_MS);

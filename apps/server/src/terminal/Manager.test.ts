@@ -629,7 +629,7 @@ it.layer(
               Layer.provide(ManagedPolicy.layerTest()),
             ),
           ),
-          Layer.provideMerge(ProjectStore.layer),
+          Layer.provideMerge(Layer.merge(ProjectStore.layer, ProjectionStore.layer)),
           Layer.provideMerge(layerGitOnly),
           Layer.provideMerge(ServerSettings.layerTest()),
           Layer.provideMerge(ServerConfig.layerTest(baseDir, baseDir)),
@@ -1407,6 +1407,41 @@ it.layer(
         expect(remotePty.killed).toBe(true);
         expect(inspectedPids).toEqual([]);
       }),
+  );
+
+  it.effect("opens on a finished session's Session Box that the recovery opened again (AI-956)", () =>
+    Effect.gen(function* () {
+      const cwd = "/t3/worktrees/reopened-terminal";
+      const box = { boxId: "box-reopened", state: "running", worktreePath: cwd };
+      let isOpen = false;
+      const currentBox = () => Effect.sync(() => (isOpen ? box : null));
+      const spawnedOn: Array<string> = [];
+      const boxes = {
+        getBoxForPath: currentBox,
+        getBoxForThread: currentBox,
+        ensureBoxReady: () => Effect.succeed({ box }),
+        fsStat: () => Effect.succeed({ exists: true, type: "dir" }),
+        spawnPtyProcess: (ready: { readonly box: typeof box }) =>
+          Effect.sync(() => {
+            spawnedOn.push(ready.box.boxId);
+            return new FakePtyProcess(9001);
+          }),
+      } as unknown as T4SessionBoxManager.T4SessionBoxManager["Service"];
+      const onBoxes = Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes);
+      const { manager, ptyAdapter } = yield* createManager().pipe(onBoxes);
+
+      yield* manager.open(openInput({ cwd, worktreePath: cwd })).pipe(
+        Effect.provideService(TerminalManager.TerminalCwdRecovery, () =>
+          Effect.sync(() => {
+            isOpen = true;
+          }),
+        ),
+        onBoxes,
+      );
+
+      expect(spawnedOn).toEqual(["box-reopened"]);
+      expect(ptyAdapter.spawnInputs).toEqual([]);
+    }),
   );
 
   it.effect.each([

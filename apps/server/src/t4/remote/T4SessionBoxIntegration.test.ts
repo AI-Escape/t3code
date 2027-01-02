@@ -39,6 +39,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
@@ -48,6 +49,7 @@ import * as NetAddress from "effect/net/NetAddress";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -65,6 +67,7 @@ import * as DeviceService from "../../device/DeviceService.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import { liveThreadShell } from "../../mcp/McpToolAccess.testkit.ts";
 import * as McpAppModelContext from "../../mcpApps/McpAppModelContext.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
@@ -91,10 +94,15 @@ import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as TerminalManager from "../../terminal/Manager.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
+import {
+  makeCapturingCodexAdapter,
+  type CapturedTurn,
+} from "../../../testkit/CapturingCodexAdapter.ts";
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
 import {
   makePersistenceLayers,
   makeProviderSession,
+  makeRun,
   makeThread,
   threadCreatedEvent,
 } from "../../../testkit/PersistenceFixtures.ts";
@@ -6844,5 +6852,427 @@ exit 0
         expect(retryPrepCalls[0]?.commandId).toMatch(/^cmd:box-setup-recovery:/);
         expect(delivered).toHaveLength(0);
       }),
+  );
+});
+
+describe("a finished session that is opened again (AI-956)", () => {
+  const boxId = "box-reopen";
+  const threadId = ThreadId.make("thread:reopen");
+  const projectId = ProjectId.make("project:reopen");
+  const providerInstanceId = ProviderInstanceId.make("codex");
+  const modelSelection = { instanceId: providerInstanceId, model: "gpt-6" };
+
+  /** A session that ran one turn on its own Session Box and was then finished. */
+  const makeFinishedSession = Effect.gen(function* () {
+    yield* TestClock.setTime(BASE_TIME_MS);
+    const tmp = yield* Effect.acquireRelease(
+      Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-reopen-"))),
+      (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+    );
+    const homeDir = NodePath.join(tmp, "home");
+    const worktreePath = NodePath.join(tmp, "worktrees", "reopen");
+    const pair = ensureSessionBoxKeyPair(
+      NodePath.join(homeDir, ".config", "t4", "session-box-ed25519.pem"),
+    );
+    const agent = yield* Effect.acquireRelease(
+      Effect.promise(() =>
+        startMockSessionAgent({
+          boxId,
+          client: "usa-rs",
+          publicKey: pair.publicKey,
+          fsRoot: NodePath.join(tmp, "box-root"),
+        }),
+      ),
+      (started) => Effect.promise(() => started.close()),
+    );
+    const launches: Array<string> = [];
+    const hooks = { onDelete: async () => {} };
+    const config = { projects: ["usa-rs"] };
+    const cfg: SessionBoxConfig = {
+      enabled: true,
+      client: "usa-rs",
+      projects: ["usa-rs"],
+      relayProxyUrl: null,
+      previewProxyUrl: null,
+      relayIp: null,
+      idleMinutes: 10,
+      deleteStoppedAfterHours: 4,
+      snapshotRetentionDays: 30,
+      maxRunning: 10,
+      maxSnapshotBytes: 524_288_000,
+      instanceType: "r8i.large",
+      pricingMode: "on-demand",
+      ed25519KeyPath: pair.privateKeyPath,
+      snapshotDir: NodePath.join(tmp, "snaps"),
+      activeIndexPath: NodePath.join(tmp, "session-boxes.active"),
+      mockEndpoint: agent.url,
+      devboxBin: "/defaults/bin/devbox",
+      devPortRange: null,
+      mopePublicHost: null,
+      worktreesDir: "/t3/worktrees",
+    };
+    const layerManager = T4SessionBoxManager.layerWithOptions({
+      config: () => ({ ...cfg, ...config }),
+      env: {},
+      homeDir,
+      awsDriver: {
+        launch: async (input) => {
+          launches.push(input.boxId);
+          return {
+            instanceId: `i-${launches.length}`,
+            privateIp: "127.0.0.1",
+            directEndpoint: agent.url,
+          };
+        },
+        start: async (input) => ({ instanceId: input.instanceId, privateIp: "127.0.0.1" }),
+        stop: async () => {},
+        terminate: async () => {
+          await hooks.onDelete();
+          agent.simulateReboot();
+        },
+        describe: async () => ({ state: "running", privateIp: "127.0.0.1" }),
+      },
+      healthPollIntervalMs: 10,
+      healthTimeoutMs: 5_000,
+    }).pipe(
+      Layer.provideMerge(
+        T4SessionBoxStore.layerWithOptions({ activeIndexPath: cfg.activeIndexPath }).pipe(
+          Layer.provide(T4Sql.layerMemory),
+        ),
+      ),
+    );
+
+    const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+    const connections: Array<string> = [];
+    const conversations: Array<string> = [];
+    const codex = makeCapturingCodexAdapter(capturedTurns, { response: "ok", modelSelection });
+    const layerDatabase = SqlitePersistence.layerMemory;
+    const layerSettings = ServerSettings.layerTest();
+    const layerRuntime = ProviderReplayHarness.layerWithRegistry(
+      { name: "t4-sb-reopen" },
+      ProviderAdapterRegistry.layerFromAdapters([
+        {
+          ...codex,
+          openSession: (input) =>
+            codex.openSession(input).pipe(
+              Effect.map((session) => {
+                connections.push(input.providerSessionId);
+                return {
+                  ...session,
+                  ensureThread: (thread) =>
+                    session
+                      .ensureThread(thread)
+                      .pipe(Effect.tap(() => Effect.sync(() => conversations.push("new")))),
+                  resumeThread: (thread) =>
+                    session.resumeThread(thread).pipe(
+                      Effect.tap(({ nativeThreadRef }) =>
+                        Effect.sync(() => conversations.push(`${nativeThreadRef?.nativeId}`)),
+                      ),
+                    ),
+                } satisfies ProviderAdapter.ProviderAdapterSessionRuntime;
+              }),
+            ),
+        },
+      ]),
+      { databaseLayer: layerDatabase, runEffectWorker: false },
+    );
+    const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
+    const context = yield* Layer.build(
+      Layer.mergeAll(
+        layerManager,
+        layerRuntime,
+        ProjectStore.layer.pipe(Layer.provide(layerDatabase)),
+        Layer.fresh(ThreadManagementService.layerWithLegacyImporter).pipe(
+          Layer.provide(Layer.mergeAll(layerRuntime, layerReceipts, layerSettings)),
+        ),
+      ).pipe(Layer.provideMerge(NodeCryptoLayer.layer)),
+    );
+    const boxes = Context.get(context, T4SessionBoxManager.T4SessionBoxManager);
+    const store = Context.get(context, T4SessionBoxStore.T4SessionBoxStore);
+    const orchestrator = Context.get(context, Orchestrator.OrchestratorV2);
+    const projections = Context.get(context, ProjectionStore.ProjectionStoreV2);
+    const sessions = Context.get(context, ProviderSessionManager.ProviderSessionManagerV2);
+    const threads = Context.get(context, ThreadManagementService.ThreadManagementService);
+    const worker = Context.get(context, EffectWorker.OrchestrationEffectWorkerV2);
+    const onBoxes = Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, boxes);
+
+    const at = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+    yield* Context.get(context, ProjectStore.ProjectStoreV2).apply({
+      aggregateKind: "project",
+      aggregateId: projectId,
+      sequence: 1,
+      occurredAt: at,
+      eventId: EventId.make("event:reopen:project"),
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.created",
+      payload: {
+        projectId,
+        title: "usa-rs",
+        workspaceRoot: NodePath.join(tmp, "project"),
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: at,
+        updatedAt: at,
+      },
+    });
+    const createThread = (id: ThreadId) =>
+      orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${id}:create`),
+        threadId: id,
+        projectId,
+        title: id,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "fix/reopen",
+        worktreePath,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    yield* createThread(threadId);
+    yield* store.upsertBox({
+      boxId,
+      threadId,
+      projectId,
+      worktreePath,
+      branch: "fix/reopen",
+      instanceId: "i-first",
+      privateIp: "127.0.0.1",
+      directEndpoint: agent.url,
+      az: null,
+      instanceType: null,
+      pricingMode: "on-demand",
+      state: "running",
+      lastActiveAt: at,
+      stoppedAt: null,
+      hibernatedAt: null,
+      terminatedAt: null,
+      snapshotPath: null,
+      snapshotSha256: null,
+      snapshotCreatedAt: null,
+      cachedGitStatusJson: null,
+      preferredPortLo: null,
+      sessionMetadataJson: null,
+      attachedThreadsJson: null,
+      error: null,
+      createdAt: at,
+      updatedAt: at,
+    });
+
+    /** A turn that no send came before, as a wake or the answer to a card starts one. */
+    const startTurn = (text: string) =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`reopen:${text}`),
+        threadId,
+        messageId: MessageId.make(`reopen:${text}`),
+        text,
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        modelSelection,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    const send = (text: string) =>
+      threads
+        .sendToThread({
+          projectId,
+          threadId,
+          commandId: CommandId.make(`reopen:${text}`),
+          messageId: MessageId.make(`reopen:${text}`),
+          text,
+          attachments: [],
+          mode: "queue",
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(onBoxes);
+    const work = (manager = boxes) =>
+      worker.drain().pipe(
+        Effect.andThen(threads.waitForThread({ projectId, threadId })),
+        Effect.provideService(T4SessionBoxManager.T4SessionBoxManager, manager),
+      );
+    const finish = Effect.gen(function* () {
+      yield* TestClock.adjust("1 minute");
+      yield* sessions.releaseIdleOnBox(boxId).pipe(onBoxes);
+      expect(yield* boxes.terminateBox(boxId)).toEqual({ ok: true });
+      yield* TestClock.adjust("1 minute");
+    });
+
+    agent.state.bootstrapped = true;
+    yield* startTurn("first");
+    yield* work();
+    yield* finish;
+    agent.state.bootstraps.length = 0;
+    expect((yield* store.getByBoxId(boxId))?.state).toBe("terminated");
+    expect(conversations).toEqual(["new"]);
+    return {
+      agent,
+      boxes,
+      capturedTurns,
+      config,
+      connections,
+      conversations,
+      createThread,
+      finish,
+      hooks,
+      launches,
+      orchestrator,
+      projections,
+      send,
+      startTurn,
+      store,
+      work,
+      worktreePath,
+      box: store.getByBoxId(boxId).pipe(Effect.map((box) => box!)),
+    };
+  });
+
+  it.effect("goes on in its own Session Box and conversation, as often as it is finished", () =>
+    Effect.gen(function* () {
+      const session = yield* makeFinishedSession;
+      for (const round of [1, 2]) {
+        const copy = NodeFS.readFileSync((yield* session.box).snapshotPath!, "utf8");
+        session.agent.state.snapshotPayloadText = `the work after round ${round}`;
+
+        yield* session.startTurn(`round ${round}`);
+        yield* session.work();
+
+        expect(yield* session.box).toMatchObject({ threadId, state: "running", terminatedAt: null });
+        expect(session.launches).toEqual(Array.from({ length: round }, () => boxId));
+        expect(session.agent.state.bootstraps).toHaveLength(round);
+        expect(
+          Buffer.from(session.agent.state.bootstraps.at(-1)!.snapshotB64!, "base64").toString(),
+        ).toBe(copy);
+        expect(connectionBoxId(session.connections.at(-1)!)).toBe(boxId);
+        expect(session.conversations).toEqual([
+          "new",
+          ...Array.from({ length: round }, () => `codex:${threadId}`),
+        ]);
+        expect(NodeFS.existsSync(session.worktreePath)).toBe(false);
+
+        yield* session.finish;
+        const ended = yield* session.box;
+        expect(ended.state).toBe("terminated");
+        expect(NodeFS.readFileSync(ended.snapshotPath!, "utf8")).toBe(
+          `the work after round ${round}`,
+        );
+      }
+    }),
+  );
+
+  it.effect("takes two messages at once before its machine runs, and starts one machine", () =>
+    Effect.gen(function* () {
+      const session = yield* makeFinishedSession;
+      yield* Effect.all([session.send("one"), session.send("two")], { concurrency: "unbounded" });
+      expect(session.launches).toEqual([]);
+      expect((yield* session.box).state).toBe("hibernated");
+
+      yield* session.work();
+      yield* session.work();
+      expect(session.launches).toEqual([boxId]);
+      const texts = (yield* Ref.get(session.capturedTurns)).map(({ text }) => text).join("\n");
+      expect(texts).toContain("one");
+      expect(texts).toContain("two");
+    }),
+  );
+
+  it.effect("starts on its box when the message comes while the box is being ended", () =>
+    Effect.gen(function* () {
+      const session = yield* makeFinishedSession;
+      yield* session.startTurn("again");
+      yield* session.work();
+
+      const deleting = yield* Deferred.make<void>();
+      const asked = yield* Deferred.make<void>();
+      session.hooks.onDelete = () =>
+        Effect.runPromise(
+          Deferred.succeed(deleting, undefined).pipe(Effect.andThen(Deferred.await(asked))),
+        );
+      const finishing = yield* session.finish.pipe(Effect.forkChild);
+      yield* Deferred.await(deleting);
+      yield* session.startTurn("during the end");
+      yield* session.work({
+        ...session.boxes,
+        ensureBoxReady: (...args) =>
+          Deferred.succeed(asked, undefined).pipe(
+            Effect.andThen(session.boxes.ensureBoxReady(...args)),
+          ),
+      });
+      yield* Fiber.join(finishing);
+
+      expect(session.launches).toEqual([boxId, boxId]);
+      expect((yield* session.box).state).toBe("running");
+      expect((yield* Ref.get(session.capturedTurns)).at(-1)!.text).toContain("during the end");
+      expect(NodeFS.existsSync(session.worktreePath)).toBe(false);
+    }),
+  );
+
+  it.effect.each([
+    "its own turn ran here since",
+    "a fork's turn ran here since, now archived",
+    "the box has no copy",
+    "the copy's file is gone",
+    "the copy is damaged",
+    "the project no longer uses Session Boxes",
+  ] as const)("goes on here when %s", (reason) =>
+    Effect.gen(function* () {
+      const session = yield* makeFinishedSession;
+      const { snapshotPath } = yield* session.box;
+      const now = yield* DateTime.now;
+      const ranHere = (id: ThreadId) =>
+        session.projections.apply({
+          type: "run.created",
+          id: EventId.make(`event:reopen:${id}:here`),
+          threadId: id,
+          occurredAt: now,
+          payload: makeRun(id, RunId.make(`run:reopen:${id}:here`), now, {
+            ordinal: 2,
+            providerInstanceId,
+            modelSelection,
+          }),
+        });
+      switch (reason) {
+        case "its own turn ran here since":
+          yield* ranHere(threadId);
+          break;
+        case "a fork's turn ran here since, now archived": {
+          const fork = ThreadId.make("thread:reopen:fork");
+          yield* session.createThread(fork);
+          yield* ranHere(fork);
+          yield* session.orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("reopen:fork:archive"),
+            threadId: fork,
+          });
+          break;
+        }
+        case "the box has no copy":
+          yield* session.store.updateBox(boxId, { snapshotPath: null, snapshotSha256: null });
+          break;
+        case "the copy's file is gone":
+          NodeFS.rmSync(snapshotPath!);
+          break;
+        case "the copy is damaged":
+          NodeFS.appendFileSync(snapshotPath!, "x");
+          break;
+        case "the project no longer uses Session Boxes":
+          session.config.projects = [];
+          break;
+      }
+      NodeFS.mkdirSync(session.worktreePath, { recursive: true });
+
+      yield* session.startTurn("again");
+      yield* session.work();
+
+      expect((yield* session.box).state).toBe("terminated");
+      expect(session.launches).toEqual([]);
+      expect((yield* Ref.get(session.capturedTurns)).at(-1)!.text).toContain("again");
+      expect(connectionBoxId(session.connections.at(-1)!)).toBeNull();
+    }),
   );
 });

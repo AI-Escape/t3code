@@ -18,6 +18,8 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
@@ -28,8 +30,9 @@ import { withWorkspaceLease } from "./workspaceLease.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
 // t4 fork (AI-770): remote Session Box worktrees live on EC2, not on mserv local disk.
-import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
+import { SessionBoxNotStartedError, sessionBoxToWorkOn } from "../t4/remote/sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import type { T4SessionBoxRow } from "../t4/remote/T4SessionBoxStore.ts";
 
 export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateError>()(
   "WorktreeRecreateError",
@@ -41,17 +44,6 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
 ) {
   override get message(): string {
     return `Could not recreate the worktree for branch '${this.branch}' at ${this.worktreePath}.`;
-  }
-}
-
-/** t4 fork (AI-895): the folder is on a Session Box, whose disk or saved copy still has the work. */
-export class SessionBoxNotStartedError extends Schema.TaggedError<SessionBoxNotStartedError>()(
-  "SessionBoxNotStartedError",
-  { boxId: Schema.String, cause: Schema.Defect() },
-) {
-  override get message(): string {
-    const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
-    return `This session's work is saved, but its machine did not start.${reason}`;
   }
 }
 
@@ -110,11 +102,29 @@ const isLeftoverWorktreeFolder = (
     Effect.orElseSucceed(() => false),
   );
 
+/** t4 fork (AI-770, AI-956): the Session Box a thread that is about to work runs on, or null. */
+const makeFindSessionBox = Effect.gen(function* () {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const projects = yield* ProjectStore.ProjectStoreV2;
+  return Effect.fn("restoreMissingWorktree.findSessionBox")(function* (
+    thread: Pick<WorktreeThread, "id" | "worktreePath">,
+  ) {
+    const boxes = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
+    return Option.isNone(boxes)
+      ? null
+      : yield* sessionBoxToWorkOn(
+          { boxes: boxes.value, projections, projects },
+          { threadId: thread.id, folder: thread.worktreePath },
+        );
+  });
+});
+
 // A checkout that is gone or holds only leftovers, which restoring would check out again.
 export const makeFindRemovedWorktree = Effect.fn("makeFindRemovedWorktree")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const taskFolders = yield* TaskFolders.TaskFolders;
+  const findSessionBox = yield* makeFindSessionBox;
   const isRemoved = (worktreePath: string) =>
     fileSystem.exists(worktreePath).pipe(
       Effect.orElseSucceed(() => true),
@@ -123,16 +133,17 @@ export const makeFindRemovedWorktree = Effect.fn("makeFindRemovedWorktree")(func
       ),
     );
   return Effect.fn("findRemovedWorktree")(function* (
-    thread: Pick<WorktreeThread, "worktreePath" | "branch">,
+    thread: Pick<WorktreeThread, "id" | "worktreePath" | "branch">,
   ) {
     const { worktreePath } = thread;
     if (worktreePath === null || thread.branch === null) return Option.none<string>();
     // t4 fork (AI-770): Session Box worktrees live remotely; never treat them as removed local folders.
-    const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
-    if (Option.isSome(boxesOpt)) {
-      const box = yield* boxesOpt.value.getBoxForPath(worktreePath);
-      if (box !== null && box.state !== "terminated") return Option.none<string>();
-    }
+    const isOnSessionBox = yield* findSessionBox(thread).pipe(
+      Effect.map((box) => box !== null),
+      // The restore that follows asks again and says what is wrong.
+      Effect.orElseSucceed(() => true),
+    );
+    if (isOnSessionBox) return Option.none<string>();
     const taskFolder = yield* taskFolders.find(worktreePath).pipe(Effect.orElseSucceed(() => null));
     if (taskFolder === null) {
       return (yield* isRemoved(worktreePath)) ? Option.some(worktreePath) : Option.none<string>();
@@ -163,6 +174,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   const projects = yield* ProjectService.ProjectService;
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
   const serverConfig = yield* ServerConfig.ServerConfig;
+  const findSessionBox = yield* makeFindSessionBox;
 
   // Storage cleanup prunes idle No project folders, which have no branch to restore from.
   // An empty folder, only directly inside the No project's own root, lets the thread run again.
@@ -336,17 +348,24 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
     // t4 fork (AI-770): wake/hydrate Session Box instead of recreating a local worktree on mserv.
     const boxesOpt = yield* Effect.serviceOption(T4SessionBoxManager.T4SessionBoxManager);
     if (Option.isSome(boxesOpt)) {
-      const remoteBox = yield* sessionBoxForThread(boxesOpt.value, {
-        threadId: thread.id,
-        folder: worktreePath,
-      });
-      if (remoteBox !== null) {
-        // Nothing on this disk depends on the wait, and the box wakes without us (AI-834).
-        yield* boxesOpt.value.ensureBoxReady(remoteBox.boxId, { waitUntilFree: true }).pipe(
-          Effect.mapError(
-            (cause) => new SessionBoxNotStartedError({ boxId: remoteBox.boxId, cause }),
-          ),
+      const boxes = boxesOpt.value;
+      // Nothing on this disk depends on the wait, and the box wakes without us (AI-834).
+      const start = ({ boxId }: T4SessionBoxRow) =>
+        boxes.ensureBoxReady(boxId, { waitUntilFree: true }).pipe(
+          Effect.mapError((cause) => new SessionBoxNotStartedError({ boxId, cause })),
           Effect.interruptible,
+        );
+      const remoteBox = yield* findSessionBox(thread);
+      if (remoteBox !== null) {
+        yield* start(remoteBox).pipe(
+          // The message came while the box was being ended: open it again, once (AI-956).
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              const box = yield* boxes.getBoxById(remoteBox.boxId);
+              const reopened = box?.state === "terminated" ? yield* findSessionBox(thread) : null;
+              return yield* reopened === null ? Effect.fail(error) : start(reopened);
+            }),
+          ),
         );
         return;
       }
@@ -469,6 +488,13 @@ export class ThreadWorktreeRestore extends Context.Service<
     readonly restore: (thread: WorktreeThread) => Effect.Effect<void, RestoreError>;
     /** `restore` for a caller already holding the worktree's workspace lease. */
     readonly restoreLeased: (thread: WorktreeThread) => Effect.Effect<void, RestoreError>;
+    /**
+     * t4 fork (AI-956): the Session Box that the thread's next turn runs on, or null. A finished
+     * thread's box is opened again. Starts no machine and takes no folder lock.
+     */
+    readonly findSessionBox: (
+      thread: Pick<WorktreeThread, "id" | "worktreePath">,
+    ) => Effect.Effect<T4SessionBoxRow | null, SessionBoxNotStartedError>;
     /** Records that a recreated checkout still needs its setup. */
     readonly markSetupPending: (worktreePath: string) => Effect.Effect<void>;
     /** A checkout this service recreated whose setup has not succeeded yet. */
@@ -535,6 +561,7 @@ export const layerThreadWorktreeRestore = Layer.effect(
       );
     });
     const restore = yield* makeRestoreMissingWorktree(markSetupPending);
+    const findSessionBox = yield* makeFindSessionBox;
     const restoreLeased = Effect.fn("ThreadWorktreeRestore.restoreLeased")(
       function* (thread: WorktreeThread) {
         const result = yield* restore(thread);
@@ -551,6 +578,7 @@ export const layerThreadWorktreeRestore = Layer.effect(
           : withWorkspaceLease(path.resolve(thread.worktreePath), restoreLeased(thread)),
       ),
       restoreLeased,
+      findSessionBox,
       markSetupPending,
       pendingSetup: Effect.fn("ThreadWorktreeRestore.pendingSetup")(function* ({
         projectId,

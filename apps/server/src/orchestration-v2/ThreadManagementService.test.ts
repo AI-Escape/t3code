@@ -247,6 +247,7 @@ it.effect.each([
   const threadId = ThreadId.make(`thread:worktree-gone:${running}`);
   const layer = makeLayer({
     worktreeRestore: Layer.succeed(ThreadWorktreeRestore, {
+      findSessionBox: () => Effect.succeed(null),
       markSetupPending: () => Effect.void,
       pendingSetup: () => Effect.undefined,
       setupDone: () => Effect.void,
