@@ -397,7 +397,7 @@ describe("t4 release watch: sweep", () => {
   );
 });
 
-/** GitHub's own answers of Jan 2, 2027: t4 #993 and #998 went in with #1024, #1094 by itself. */
+/** GitHub's own answers: the first brought other PRs in with it, the second only itself. */
 const PR_1024 = {
   number: 1024,
   state: "closed",
@@ -567,6 +567,7 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
       // The later one was documentation, live at once. This one waited for a rollout.
       name: "it was merged by itself and a later one is live",
       pr: 1094,
+      owned: true,
       github: {
         view: merged(PR_1094.merge_commit_sha, PR_1094.merged_at),
         commits: { [PR_1094.merge_commit_sha]: [PR_1094] },
@@ -575,11 +576,13 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
     {
       name: "it was closed and an open one holds its commits",
       pr: 1090,
+      owned: false,
       github: { view: closed(HEAD_998), commits: { [HEAD_998]: [PR_1096] } },
     },
     {
       name: "it was closed and its commits wait in a train branch",
       pr: 1090,
+      owned: false,
       github: {
         view: closed(HEAD_998),
         commits: { [HEAD_998]: [{ ...PR_1024, base: { ref: "t3/train-40" } }] },
@@ -589,19 +592,21 @@ describe("t4 release watch: a repository released by hand (AI-966)", () => {
       // Another repository's PR, filed in this queue: here the number is an old one.
       name: "its number is another repository's",
       pr: 741,
+      owned: true,
       github: {
         view: closed(HEAD_998),
         commits: { [HEAD_998]: [{ ...PR_1024, merged_at: "2026-08-04T23:17:57Z" }] },
       },
     },
-  ])("tells nobody while $name", ({ pr, github }) => {
+  ])("tells nobody while $name", ({ pr, owned, github }) => {
     const h = byHand(github);
     return Effect.gen(function* () {
       yield* TestClock.setTime(START);
       const store = yield* T4Store.T4Store;
       for (const shipped of [1024, 1095])
         yield* store.updateRelease({ projectId: "p1", pr: shipped, state: "shipped" });
-      yield* store.updateRelease({ projectId: "p1", pr, ...OWNER });
+      // A closed PR without a queue row is the one that could be called dropped.
+      if (owned) yield* store.updateRelease({ projectId: "p1", pr, ...OWNER });
       yield* store.waitForRelease({ projectId: "p1", pr, threadId: "t-waiter" });
       yield* T4ReleaseWatch.sweep;
       yield* TestClock.adjust("10 minutes");
