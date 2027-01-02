@@ -90,7 +90,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
-import { decidedStop } from "../t4/t4Notes.ts";
+import { decidedStop, FORCE_STOP_REASON } from "../t4/t4Notes.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -700,7 +700,6 @@ function latestSteerableRun(
 }
 
 const SETTLE_AFTER_RUN_WAIT_MS = 24 * 60 * 60 * 1_000;
-const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
 

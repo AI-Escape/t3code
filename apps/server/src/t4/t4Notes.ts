@@ -34,12 +34,18 @@ export const STALL_OPENING = "(Thread tools: your turn stalled - no output for";
 /** What a turn cut by T4Stalls shows as its stop; any other stop is somebody's decision. */
 export const STALL_RECOVERY_REASON = "t4 stall recovery";
 
-/** The reason of a Stop somebody decided on. A turn keeps one: a later Stop replaces it. */
+export const FORCE_STOP_REASON = "Force stopped by user";
+
+/**
+ * The reason of a Stop somebody decided on. A turn keeps one request: a later Stop replaces it.
+ * Force stop of a turn nobody had stopped leaves only its result.
+ */
 export const decidedStop = (items: ReadonlyArray<OrchestrationV2TurnItem>): string | undefined =>
   items.flatMap((item) =>
-    item.type === "run_interrupt_request" &&
-    item.status !== "cancelled" &&
-    item.message !== STALL_RECOVERY_REASON
+    (item.type === "run_interrupt_request" &&
+      item.status !== "cancelled" &&
+      item.message !== STALL_RECOVERY_REASON) ||
+    (item.type === "run_interrupt_result" && item.message === FORCE_STOP_REASON)
       ? [item.message]
       : [],
   )[0];
@@ -48,10 +54,13 @@ export const decidedStop = (items: ReadonlyArray<OrchestrationV2TurnItem>): stri
 const STALL_NOTE_ID_PREFIX = "t4:stall-note:";
 export const stallNoteId = (cutRunId: RunId, uuid: string) =>
   MessageId.make(`${STALL_NOTE_ID_PREFIX}${cutRunId}:${uuid}`);
-export const stallNoteCutRunId = (messageId: MessageId): RunId | undefined =>
-  messageId.startsWith(STALL_NOTE_ID_PREFIX)
-    ? RunId.make(messageId.slice(STALL_NOTE_ID_PREFIX.length, messageId.lastIndexOf(":")))
-    : undefined;
+/** Also of a note T4UnreadSteerReactor sends again, which puts its own prefix before the id. */
+export const stallNoteCutRunId = (messageId: MessageId): RunId | undefined => {
+  const note = messageId.indexOf(STALL_NOTE_ID_PREFIX);
+  return note === -1
+    ? undefined
+    : RunId.make(messageId.slice(note + STALL_NOTE_ID_PREFIX.length, messageId.lastIndexOf(":")));
+};
 
 /** Why the orchestrator refuses that note. */
 export const STALL_NOTE_STOPPED = "Somebody stopped this thread since its turn was cut.";

@@ -17,6 +17,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RUN_STOPPED_BY_PROVIDER_REASON,
   RUN_STOPPED_BY_USER_REASON,
   RunId,
   ThreadId,
@@ -35,6 +36,7 @@ import * as T4PlanBriefGate from "./planBriefGate.ts";
 import * as T4Sql from "./T4Sql.ts";
 import * as T4Stalls from "./T4Stalls.ts";
 import * as T4Store from "./T4Store.ts";
+import * as T4UnreadSteerReactor from "./T4UnreadSteerReactor.ts";
 import {
   SUPERSEDED_COMMAND_SILENCE_MINUTES,
   isStallEligible,
@@ -43,7 +45,12 @@ import {
   stallNote,
   type StallTurnItem,
 } from "./T4Stalls.ts";
-import { decidedStop, STALL_RECOVERY_REASON, stallNoteCutRunId } from "./t4Notes.ts";
+import {
+  decidedStop,
+  FORCE_STOP_REASON,
+  STALL_RECOVERY_REASON,
+  stallNoteCutRunId,
+} from "./t4Notes.ts";
 
 const MINUTE = 60_000;
 const NOW = 1_000 * MINUTE;
@@ -478,11 +485,15 @@ describe("who stopped the turn (AI-902)", () => {
     }
   });
 
-  it("counts no Stop that was taken back", () => {
+  it("counts no Stop that was taken back, and no end its provider chose", () => {
     const stop = (status: string) =>
       decidedStop([stopItem(3, RUN_STOPPED_BY_USER_REASON, 20, status) as never]);
     expect(stop("completed")).toBe(RUN_STOPPED_BY_USER_REASON);
     expect(stop("cancelled")).toBeUndefined();
+    const end = (message: string) =>
+      decidedStop([{ ...item(3, "run_interrupt_result", "interrupted", 20), message } as never]);
+    expect(end(FORCE_STOP_REASON)).toBe(FORCE_STOP_REASON);
+    expect(end(RUN_STOPPED_BY_PROVIDER_REASON)).toBeUndefined();
   });
 
   it.effect("cuts a hung T3 call under its own name and tells the agent", () =>
@@ -538,6 +549,8 @@ const recoverTurn = Effect.fn(function* (input: {
   readonly nextMessage?: true;
   /** The provider has not acted on the cut when the note goes out, so the note waits its turn. */
   readonly cutStaysOpen?: true;
+  /** The running turn takes the note in but has not read it: Claude's command still runs. */
+  readonly noteUnread?: true;
   readonly failedSends?: number;
   readonly afterwards?: (turn: StalledTurn) => Effect.Effect<unknown>;
   readonly onKill?: (turn: StalledTurn) => Effect.Effect<unknown>;
@@ -560,20 +573,30 @@ const recoverTurn = Effect.fn(function* (input: {
         cwd,
         capabilities: CodexProviderCapabilities,
         turns,
-        onInterrupt: ({ providerThread, providerTurnId }) =>
-          Queue.offer(
-            turns.find((started) => started.turn.providerThread.id === providerThread.id)!.events,
-            {
-              type: "turn.terminal",
-              driver,
-              providerThreadId: providerThread.id,
-              providerTurnId,
-              runOrdinal: 1,
-              status: "interrupted",
-              failure: null,
-              threadDisposition: "reusable",
-            },
-          ).pipe(Effect.asVoid),
+        onInterrupt: ({ providerThread, providerTurnId }) => {
+          const { turn, events } = turns.findLast(
+            (started) => started.turn.providerThread.id === providerThread.id,
+          )!;
+          return Queue.offer(events, {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: providerThread.id,
+            providerTurnId,
+            runOrdinal: turn.runOrdinal,
+            status: "interrupted",
+            failure: null,
+            threadDisposition: "reusable",
+          }).pipe(Effect.asVoid);
+        },
+        onSteer: ({ threadId, runId, message }) =>
+          Queue.offer(turns.at(-1)!.events, {
+            type: "steer.updated",
+            driver,
+            threadId,
+            runId,
+            messageId: message.messageId,
+            status: "pending",
+          }).pipe(Effect.asVoid),
       }),
     ]),
   }).pipe(
@@ -721,7 +744,40 @@ const recoverTurn = Effect.fn(function* (input: {
         ),
       ),
     );
-    if (input.afterwards !== undefined) {
+    if (input.noteUnread === true) {
+      const noteItem = orchestrator
+        .getThreadProjection(threadId)
+        .pipe(
+          Effect.map(({ turnItems }) =>
+            turnItems.find(
+              (item) => item.type === "user_message" && item.messageId.startsWith("t4:stall-note:"),
+            )!,
+          ),
+        );
+      const isUnread = yield* heard(
+        (event) =>
+          event.type === "turn-item.updated" &&
+          event.payload.type === "user_message" &&
+          event.payload.messageId.startsWith("t4:stall-note:") &&
+          event.payload.status === "pending",
+      );
+      yield* worker.drain();
+      yield* Fiber.join(isUnread);
+      const ended = yield* heard(
+        (event) => event.type === "run.updated" && event.payload.status === "interrupted",
+      );
+      yield* input.afterwards!(turn);
+      yield* worker.drain();
+      yield* Fiber.join(ended);
+      // The user goes on before T3 sends again what the Stop dropped unread.
+      yield* say("something else", "queue_after_active");
+      const dropped = yield* noteItem;
+      expect(dropped.status).toBe("cancelled");
+      const reactor = yield* T4UnreadSteerReactor.T4UnreadSteerReactor.pipe(
+        Effect.provide(T4UnreadSteerReactor.layer),
+      );
+      yield* reactor.handle({ type: "turn-item.updated", threadId, payload: dropped } as never);
+    } else if (input.afterwards !== undefined) {
       yield* input.afterwards(turn);
       yield* Fiber.join(noteDecided);
     }
@@ -731,7 +787,7 @@ const recoverTurn = Effect.fn(function* (input: {
         item.type === "run_interrupt_request" ? [item.message] : [],
       ),
       restarts: runs.flatMap((run) =>
-        stallNoteCutRunId(run.userMessageId) === undefined ? [] : [run.status],
+        run.userMessageId.includes("t4:stall-note:") ? [run.status] : [],
       ),
       stalls,
     };
@@ -778,7 +834,7 @@ describe("a Stop T3 accepted outlives stall recovery (AI-902)", () => {
     [
       "a Force stop once the cut turn has ended",
       { at: { "before the note": forceStop } },
-      { stops: ["Force stopped by user"], stalls: 1 },
+      { stops: [FORCE_STOP_REASON], stalls: 1 },
     ],
     [
       "a Stop of the message that ran after the cut",
@@ -803,6 +859,16 @@ describe("a Stop T3 accepted outlives stall recovery (AI-902)", () => {
       },
       { stops: [RUN_STOPPED_BY_USER_REASON], stalls: 1 },
     ],
+    [
+      "a Stop of the message that holds the note unread",
+      { nextMessage: true, noteUnread: true, afterwards: stop() },
+      { stops: [STALL_RECOVERY_REASON, RUN_STOPPED_BY_USER_REASON], stalls: 1 },
+    ],
+    [
+      "a Force stop of the message that holds the note unread",
+      { nextMessage: true, noteUnread: true, afterwards: forceStop },
+      { stops: [STALL_RECOVERY_REASON], stalls: 1 },
+    ],
   ] as const)("keeps %s", ([, input, expected]) =>
     Effect.gen(function* () {
       expect(yield* recoverTurn(input)).toEqual({ ...expected, restarts: [] });
@@ -815,7 +881,7 @@ describe("a Stop T3 accepted outlives stall recovery (AI-902)", () => {
         cutStaysOpen: true,
         afterwards: forceStop,
       });
-      expect(stops).toEqual(["Force stopped by user"]);
+      expect(stops).toEqual([FORCE_STOP_REASON]);
       expect(restarts).toEqual(["cancelled"]);
     }),
   );

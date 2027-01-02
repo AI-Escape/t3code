@@ -3007,29 +3007,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   /**
    * t4 fork (AI-902): the note that restarts a stalled turn must not outlive a Stop of that turn or
-   * of the last one that ran. Decided under the thread lock, where every Stop is applied.
+   * of one that ran since. Decided under the thread lock, where every Stop is applied.
    */
-  const isStoppedStallNote = Effect.fn("Orchestrator.isStoppedStallNote")(function* (
-    projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
-    messageId: MessageId,
-  ) {
-    const cutRunId = stallNoteCutRunId(messageId);
-    if (cutRunId === undefined) return false;
-    const threadId = projection.thread.id;
-    if (decidedStop(yield* stopRecords(threadId, cutRunId)) !== undefined) return true;
-    const latest = latestExecutedRun(projection.runs);
-    if (latest === null || latest.id === cutRunId) return false;
-    const records = yield* stopRecords(threadId, latest.id);
-    if (records.length > 0) return decidedStop(records) !== undefined;
-    // Force stop of a turn that had no stop yet leaves only its result.
-    const { turnItems } = yield* projectionStore
-      .getThreadRecords(threadId, ["turnItems"], {
-        turnItemTypes: ["run_interrupt_result"],
-        turnItemRunIds: [latest.id],
-      })
-      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
-    return turnItems.length > 0;
-  });
+  const isStoppedStallNote = Effect.fn("Orchestrator.isStoppedStallNote")(
+    function* (threadId: ThreadId, messageId: MessageId) {
+      const cutRunId = stallNoteCutRunId(messageId);
+      if (cutRunId === undefined) return false;
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+      const cut = runs.find((run) => run.id === cutRunId);
+      if (cut === undefined) return false;
+      const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["run_interrupt_request", "run_interrupt_result"],
+        turnItemRunIds: runs.flatMap((run) =>
+          run === cut || runRanAfter(run, cut) ? [run.id] : [],
+        ),
+      });
+      return decidedStop(turnItems) !== undefined;
+    },
+    (effect, threadId) =>
+      effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+  );
 
   const cancelStaleQuestionWakes = Effect.fn("Orchestrator.cancelStaleQuestionWakes")(function* (
     projection: OrchestrationV2ThreadProjection,
@@ -3108,11 +3105,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       ),
     );
-    const { message, others } = readTogether({
-      first,
-      behind: waiting.filter(
+    const behind = yield* Effect.filter(
+      waiting.filter(
         ({ run }) => run.id !== firstRun.id && !pullRequestWatchWakeAwaitsRead(projection, run),
       ),
+      (other) =>
+        isStoppedStallNote(projection.thread.id, other.message.id).pipe(
+          Effect.map((stopped) => !stopped),
+        ),
+    );
+    const { message, others } = readTogether({
+      first,
+      behind,
       brief,
       now: DateTime.toEpochMillis(now),
     });
@@ -3215,7 +3219,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               isStalePullRequestWatchWake(projection, candidate) ||
               // A user who starts the queue themselves takes their Stop back.
               (options?.userStarted !== true &&
-                (yield* isStoppedStallNote(projection, candidate.userMessageId)))
+                (yield* isStoppedStallNote(threadId, candidate.userMessageId)))
             ) {
               yield* writeSystemEvents(
                 queuedRunCancellationEvents(projection, candidate, yield* DateTime.now),
@@ -4564,7 +4568,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         continue;
       }
       // Stop drops a steer it reached; say so, as the adapter does for steers it still held.
-      if (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)) {
+      if (
+        (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)) ||
+        (yield* isStoppedStallNote(threadId, message.id))
+      ) {
         const now = yield* DateTime.now;
         yield* writeSystemEvents([
           {
@@ -8911,7 +8918,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "Another run started in this thread since.",
       });
     }
-    if (yield* isStoppedStallNote(projection, command.messageId)) {
+    if (yield* isStoppedStallNote(command.threadId, command.messageId)) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
