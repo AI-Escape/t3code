@@ -1004,7 +1004,8 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
     () =>
       Effect.gen(function* () {
         const { story } = yield* limitServer();
-        const worktreePath = "/t3/worktrees/usa-6701";
+        const fs = yield* FileSystem.FileSystem;
+        const worktreePath = yield* fs.makeTempDirectoryScoped({ prefix: "t4-helper-box-" });
         const read = (check: (found: ReadonlyArray<SessionBoxConversation>) => void) =>
           Story.server(
             "the box asks for its helpers' conversations",
@@ -1019,6 +1020,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
           // Without the step that creates the parent outside a worktree.
           ...delegates.slice(1),
           stops(180),
+          ...wakes(/\[failed\]:/),
           read((found) => {
             assert.deepEqual(
               found.map(({ driver }) => driver),
@@ -1031,7 +1033,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
           Story.succeed(Provider.unloadThread),
           read((found) => assert.isEmpty(found)),
         );
-      }).pipe(atStopTime),
+      }).pipe(atStopTime, Effect.provide(NodeServices.layer)),
   );
 
   // t4 fork (AI-932)
