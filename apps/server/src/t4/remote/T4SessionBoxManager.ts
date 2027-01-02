@@ -70,6 +70,7 @@ import {
   type RemoteSecretsSyncRequest,
   type RemoteStdioRetryOptions,
   type SessionBoxTarget,
+  RemoteSessionTransportError,
 } from "./RemoteProcessTransport.ts";
 import { findArtifactLinks } from "./sessionBoxArtifactLinks.ts";
 import {
@@ -235,6 +236,11 @@ export interface SessionBoxAwsDriver {
     readonly instanceId: string;
   }) => Promise<AwsInstanceInfo>;
   readonly stop: (input: { readonly boxId: string; readonly instanceId: string }) => Promise<void>;
+  /** Restarts a running machine in place: same disk, same address (AI-960). Without it none is. */
+  readonly restart?: (input: {
+    readonly boxId: string;
+    readonly instanceId: string;
+  }) => Promise<void>;
   readonly terminate: (input: {
     readonly boxId: string;
     readonly instanceId: string;
@@ -479,6 +485,8 @@ export interface SessionBoxProviderMetadata {
   readonly pendingSnapshotHydration?: boolean;
   readonly pendingSpotReclaimResume?: PendingSpotReclaimResume | null;
   readonly boxInfraRecovery?: BoxInfraRecoveryMap | null;
+  /** When T3 last restarted the machine because the agent on it had stopped answering (AI-960). */
+  readonly agentRestartedAt?: string;
   readonly needsOnDemandMigration?: boolean;
   readonly preserveLocalArtifactsOnNextWake?: boolean;
   /**
@@ -541,6 +549,7 @@ export type SessionBoxInfraFailureThreadShell = Pick<
   | "status"
   | "activeRunId"
   | "latestRunId"
+  | "latestRunRequestedAt"
   | "deletedAt"
   | "archivedAt"
   | "settledOverride"
@@ -665,6 +674,8 @@ export interface T4SessionBoxManagerOptions {
   readonly healthPollIntervalMs?: number;
   readonly healthTimeoutMs?: number;
   readonly runningHealthRecheckMs?: number;
+  /** How long a running box may take to answer `/health` or a secrets sync. */
+  readonly answerTimeoutMs?: number;
   readonly slotWaitTimeoutMs?: number;
   readonly slotPollIntervalMs?: number;
   readonly stopConcurrency?: number;
@@ -706,6 +717,12 @@ const BOX_INFRA_RECOVERY_MAX_FAILURE_AGE_MS = 24 * 60 * 60_000;
 const MAX_BOX_INFRA_RECOVERY_ENTRIES = 64;
 const MAX_SETUP_INFRA_RECOVERY_ENTRIES = 512;
 const MAX_LOGGED_INFRA_CAP_RUN_IDS = 512;
+// AI-960: a machine is restarted when the agent on it was silent this long, over this many tries.
+const SILENT_RESTART_MS = 5 * 60_000;
+const SILENT_RESTART_TRIES = 5;
+const SILENT_RESTART_AGAIN_MS = 60 * 60_000;
+/** How long an answer from another box shows that the link to the boxes works. */
+const LINK_PROOF_MS = 60_000;
 const DEVBOX_JOB_ACTIONS: ReadonlySet<string> = new Set<DevboxJobAction>([
   "start",
   "status",
@@ -792,6 +809,8 @@ const BOX_BUSY_LOAD = 0.6;
 const BOX_KEPT_LOG_INTERVAL_MS = 60 * 60_000;
 
 /** AI-839: why an idle box must stay on, from its answer to `BOX_WORK_COMMAND`; null when it may stop. */
+const isRemoteSessionTransportError = Schema.is(RemoteSessionTransportError);
+
 function sessionBoxWorkReason(answer: string) {
   const end = /^--- (\d+)\n\S+ (\d+\.\d+) /m.exec(answer);
   if (end === null) return "work_unknown" as const;
@@ -920,6 +939,10 @@ export type DevboxAwsCommand =
       readonly input: { readonly boxId: string; readonly instanceId: string };
     }
   | {
+      readonly op: "restart";
+      readonly input: { readonly boxId: string; readonly instanceId: string };
+    }
+  | {
       readonly op: "terminate";
       readonly input: { readonly boxId: string; readonly instanceId: string };
     }
@@ -983,6 +1006,8 @@ function buildDevboxAwsArgs(
       return ["session-box-aws", "start", "--instance-id", command.input.instanceId];
     case "stop":
       return ["session-box-aws", "stop", "--instance-id", command.input.instanceId];
+    case "restart":
+      return ["session-box-aws", "restart", "--instance-id", command.input.instanceId];
     case "terminate":
       return ["session-box-aws", "terminate", "--instance-id", command.input.instanceId];
     case "describe":
@@ -1102,6 +1127,10 @@ export function createDefaultAwsDriver(getConfig: () => SessionBoxConfig): Sessi
     stop: async (input) => {
       if (getConfig().mockEndpoint !== null) return;
       await invokeDevbox({ op: "stop", input });
+    },
+    restart: async (input) => {
+      if (getConfig().mockEndpoint !== null) return;
+      await invokeDevbox({ op: "restart", input });
     },
     terminate: async (input) => {
       if (getConfig().mockEndpoint !== null) return;
@@ -2431,6 +2460,9 @@ function parseSessionMetadataJson(raw: string | null | undefined): SessionBoxPro
         : {}),
       ...(pendingSpotReclaimResume !== null ? { pendingSpotReclaimResume } : {}),
       ...(boxInfraRecovery !== null ? { boxInfraRecovery } : {}),
+      ...(typeof obj.agentRestartedAt === "string"
+        ? { agentRestartedAt: obj.agentRestartedAt }
+        : {}),
       ...(obj.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
       ...(obj.preserveLocalArtifactsOnNextWake === true
         ? { preserveLocalArtifactsOnNextWake: true }
@@ -3914,6 +3946,11 @@ export class T4SessionBoxManager extends Context.Service<
      * pair. Returns how many boxes were told their ports.
      */
     readonly syncPreviewPorts: () => Effect.Effect<number>;
+    /**
+     * Looks again at running boxes that did not answer or are not set up: restarts the machine of an
+     * agent that hangs, and sets up a box that restarted.
+     */
+    readonly checkTroubledBoxes: () => Effect.Effect<void>;
     readonly syncSharedHomeFromBox: (
       input: SharedHomeSyncInput,
     ) => Effect.Effect<SharedHomeSyncResult, T4SessionBoxError>;
@@ -4063,12 +4100,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     describe: (input) => machineDriver.describe(input),
   };
   const describeAllMachines = machineDriver.describeAll;
+  const restartMachine =
+    machineDriver.restart === undefined ? undefined : changesMachine(machineDriver.restart);
   const devboxJobDriver = options.devboxJobDriver ?? createDefaultDevboxJobDriver(getConfig, env);
   const previewProxyDriver = options.previewProxyDriver ?? defaultPreviewProxyDriver;
   const healthPollIntervalMs = options.healthPollIntervalMs ?? 500;
   const healthTimeoutMs = options.healthTimeoutMs ?? 180_000;
   const runningHealthRecheckMs =
     options.runningHealthRecheckMs ?? DEFAULT_RUNNING_HEALTH_RECHECK_MS;
+  const fastHealthTimeoutMs = options.answerTimeoutMs ?? FAST_PATH_HEALTH_TIMEOUT_MS;
   const slotWaitTimeoutMs = options.slotWaitTimeoutMs ?? 60_000;
   const slotPollIntervalMs = options.slotPollIntervalMs ?? 500;
   const maxArtifactsBundleBytes = options.maxArtifactsBundleBytes ?? MAX_BUNDLE_BYTES;
@@ -4214,6 +4254,19 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const verifiedBootstrapByBox = new Map<string, VerifiedBootstrapRecord>();
   const consecutiveSecretSyncFailures = new Map<string, number>();
   const keptBoxLoggedAtMs = new Map<string, number>();
+  // AI-960: running boxes that do not answer (since `sinceMs`) or are not set up, until they are seen
+  // to be set up; and what shows that a silence is not the link's fault.
+  const boxesToCheck = new Map<
+    string,
+    {
+      readonly sinceMs: number | null;
+      readonly failedTries: number;
+      readonly isWaitLogged: boolean;
+    }
+  >();
+  const notSilent = { sinceMs: null, failedTries: 0, isWaitLogged: false } as const;
+  const answeredAtMs = new Map<string, number>();
+  const heldWithoutAnswerAtMs = new Map<string, number>();
   const pendingCredentialRetryByBox = new Map<
     string,
     { readonly payload: RemoteSecretsSyncRequest; readonly version: number }
@@ -4247,6 +4300,34 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     ),
   );
 
+  /** Remembers whether the box answered; an error from the box itself is an answer too. */
+  const heardFrom = async <A>(boxId: string, request: Promise<A>): Promise<A> => {
+    const answered = () => {
+      answeredAtMs.set(boxId, managerClock.currentTimeMillisUnsafe());
+      heldWithoutAnswerAtMs.delete(boxId);
+      if (boxesToCheck.has(boxId)) boxesToCheck.set(boxId, notSilent);
+    };
+    try {
+      const answer = await request;
+      answered();
+      return answer;
+    } catch (error) {
+      if (isRemoteSessionTransportError(error)) {
+        if (error.status !== undefined) answered();
+        else if ((error.unansweredMs ?? 0) >= fastHealthTimeoutMs) {
+          heldWithoutAnswerAtMs.set(boxId, managerClock.currentTimeMillisUnsafe());
+        }
+      }
+      throw error;
+    }
+  };
+  const askHealth = async (target: SessionBoxTarget, timeoutMs?: number) => {
+    const health = await heardFrom(target.boxId, agentHealth(target, timeoutMs));
+    // It restarted, and refuses everything else until T3 has set it up, a save before a stop too.
+    if (health.bootstrapped === false) boxesToCheck.set(target.boxId, notSilent);
+    return health;
+  };
+
   const recordVerifiedBootstrap = Effect.fn("T4SessionBoxManager.recordVerifiedBootstrap")(
     function* (boxId: string, instanceId: string | null, health: RemoteHealthResponse | null) {
       if (!instanceId) {
@@ -4266,6 +4347,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       });
       if (health !== null && health.ok) {
         consecutiveSecretSyncFailures.delete(boxId);
+        boxesToCheck.delete(boxId);
       }
     },
   );
@@ -4530,6 +4612,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         : persisted.boxInfraRecovery != null && Object.keys(persisted.boxInfraRecovery).length > 0
           ? { boxInfraRecovery: persisted.boxInfraRecovery }
           : {}),
+      ...(persisted.agentRestartedAt !== undefined
+        ? { agentRestartedAt: persisted.agentRestartedAt }
+        : {}),
       ...(targetNeedsMigration !== undefined
         ? targetNeedsMigration
           ? { needsOnDemandMigration: true }
@@ -4804,6 +4889,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             ...(persisted.boxInfraRecovery != null
               ? { boxInfraRecovery: persisted.boxInfraRecovery }
               : {}),
+            ...(persisted.agentRestartedAt !== undefined
+              ? { agentRestartedAt: persisted.agentRestartedAt }
+              : {}),
             ...(persisted.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
             ...(persisted.preserveLocalArtifactsOnNextWake === true
               ? { preserveLocalArtifactsOnNextWake: true }
@@ -4863,6 +4951,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             : {}),
           ...(persisted.boxInfraRecovery != null
             ? { boxInfraRecovery: persisted.boxInfraRecovery }
+            : {}),
+          ...(persisted.agentRestartedAt !== undefined
+            ? { agentRestartedAt: persisted.agentRestartedAt }
             : {}),
           ...(persisted.needsOnDemandMigration === true ? { needsOnDemandMigration: true } : {}),
           ...(persisted.preserveLocalArtifactsOnNextWake === true
@@ -4982,6 +5073,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         ...(pendingSpotReclaimResume !== null ? { pendingSpotReclaimResume } : {}),
         ...(boxInfraRecovery !== null && Object.keys(boxInfraRecovery).length > 0
           ? { boxInfraRecovery }
+          : {}),
+        ...(persisted.agentRestartedAt !== undefined
+          ? { agentRestartedAt: persisted.agentRestartedAt }
           : {}),
         ...(needsOnDemandMigration ? { needsOnDemandMigration: true } : {}),
         ...(preserveLocalArtifactsOnNextWake ? { preserveLocalArtifactsOnNextWake: true } : {}),
@@ -5319,7 +5413,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     while (performance.now() < deadline) {
       const remainingMs = Math.max(1, Math.ceil(deadline - performance.now()));
       try {
-        const health = await agentHealth(target, Math.min(5_000, effectiveTimeoutMs, remainingMs));
+        const health = await askHealth(target, Math.min(5_000, effectiveTimeoutMs, remainingMs));
         if (health.ok) return;
       } catch (err) {
         lastError = err;
@@ -5332,6 +5426,126 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       `Timed out waiting for t4-session-agent /health (${lastError instanceof Error ? lastError.message : "unreachable"})`,
     );
   };
+
+  /**
+   * After a relay outage, or after T3 itself stood still, every box is silent at once. So a silent
+   * box counts only while another one answers, or while it is the only silent one and its own port
+   * still takes connections.
+   */
+  const isLinkProven = (boxId: string, nowMs: number): boolean => {
+    const isRecent = (atMs: number | undefined) =>
+      atMs !== undefined && nowMs - atMs <= LINK_PROOF_MS;
+    if ([...answeredAtMs].some(([other, atMs]) => other !== boxId && isRecent(atMs))) return true;
+    return (
+      isRecent(heldWithoutAnswerAtMs.get(boxId)) &&
+      [...boxesToCheck].every(([other, { sinceMs }]) => other === boxId || sinceMs === null)
+    );
+  };
+
+  /**
+   * AI-960: counts a failed try to reach a box that AWS calls running, and restarts its machine on the
+   * same disk once the agent on it was silent for long enough. The agent then comes up without its
+   * keys, and the next look sets it up again. Call it under the box's lock. Returns whether it did.
+   */
+  const restartIfSilent = Effect.fn("T4SessionBoxManager.restartIfSilent")(function* (
+    { boxId, instanceId }: T4SessionBoxRow,
+    described: AwsDescribeResult,
+  ) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const linkProven = isLinkProven(boxId, nowMs);
+    const before = boxesToCheck.get(boxId) ?? notSilent;
+    const sinceMs = before.sinceMs ?? nowMs;
+    const silence = {
+      ...before,
+      sinceMs,
+      failedTries: before.failedTries + (linkProven ? 1 : 0),
+    };
+    boxesToCheck.set(boxId, silence);
+    const silentMs = nowMs - sinceMs;
+    if (
+      restartMachine === undefined ||
+      instanceId === null ||
+      !linkProven ||
+      silentMs < SILENT_RESTART_MS ||
+      silence.failedTries < SILENT_RESTART_TRIES ||
+      described.spotInterrupted === true ||
+      inFlightBoxEvents.has(`${boxId}:spot_reclaim`) ||
+      stoppingBoxes.has(boxId)
+    ) {
+      return false;
+    }
+    const about = { boxId, instanceId, silentMs, failedTries: silence.failedTries };
+
+    const fresh = yield* getBoxById(boxId);
+    if (fresh === null || fresh.state !== "running") return false;
+    const restartedAt = parseSessionMetadataJson(fresh.sessionMetadataJson).agentRestartedAt;
+    if (restartedAt !== undefined && nowMs - Date.parse(restartedAt) < SILENT_RESTART_AGAIN_MS) {
+      if (!silence.isWaitLogged) {
+        boxesToCheck.set(boxId, { ...silence, isWaitLogged: true });
+        yield* Effect.logWarning(
+          "t4 session box is silent again within an hour of its restart; its machine is not restarted now",
+          { ...about, restartedAt },
+        );
+      }
+      return false;
+    }
+
+    // Also after a failed command: AWS may have taken it, so the box gets its time to come back.
+    boxesToCheck.set(boxId, notSilent);
+    const restarted = yield* Effect.tryPromise({
+      try: () => restartMachine({ boxId, instanceId }),
+      catch: (cause) =>
+        new T4SessionBoxError({
+          operation: "restart",
+          boxId,
+          reason: cause instanceof Error ? cause.message : String(cause),
+          cause,
+        }),
+    }).pipe(
+      Effect.as(true),
+      Effect.catch((cause) =>
+        Effect.logWarning("t4 session box silent, and its machine could not be restarted", {
+          ...about,
+          cause,
+        }).pipe(Effect.as(false)),
+      ),
+    );
+    if (!restarted) return false;
+    yield* Effect.logWarning(
+      "t4 session box restarted its machine, because the agent on it had stopped answering",
+      about,
+    );
+    verifiedBootstrapByBox.delete(boxId);
+    heldWithoutAnswerAtMs.delete(boxId);
+    const atIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
+    yield* withBoxMetaLock(
+      boxId,
+      Effect.gen(function* () {
+        const latest = (yield* getBoxById(boxId)) ?? fresh;
+        const meta = parseSessionMetadataJson(latest.sessionMetadataJson);
+        // The tries to resume its sessions failed on the silent agent, so they count from zero again.
+        const boxInfraRecovery = Object.fromEntries(
+          Object.entries(meta.boxInfraRecovery ?? {}).map(([threadId, tries]) => [
+            threadId,
+            { ...tries, attempts: 0 },
+          ]),
+        );
+        yield* store.updateBox(boxId, {
+          sessionMetadataJson: serializeSessionMetadataJson({
+            ...meta,
+            boxInfraRecovery,
+            agentRestartedAt: atIso,
+          }),
+          updatedAt: atIso,
+        });
+      }),
+    ).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("t4 session box restart could not be noted", { ...about, cause }),
+      ),
+    );
+    return true;
+  }, Effect.uninterruptible);
 
   const reconcileUnreachableRunningBox = Effect.fn(
     "T4SessionBoxManager.reconcileUnreachableRunningBox",
@@ -5515,7 +5729,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               return { kind: "still-unreachable" as const };
             }
             const healthAttempt = yield* Effect.tryPromise({
-              try: () => agentHealth(target, FAST_PATH_HEALTH_TIMEOUT_MS),
+              try: () => askHealth(target, fastHealthTimeoutMs),
               catch: (cause) =>
                 new T4SessionBoxError({
                   operation: "reconcile-health",
@@ -5546,7 +5760,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               return { kind: "healthy" as const };
             }
             verifiedBootstrapByBox.delete(latestBox.boxId);
-            return { kind: "still-unreachable" as const };
+            return (yield* restartIfSilent(latestBox, described))
+              ? { kind: "restarted" as const }
+              : { kind: "still-unreachable" as const };
           }
 
           return { kind: "skipped" as const };
@@ -5591,6 +5807,21 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
   });
 
+  const checkTroubledBoxes: T4SessionBoxManager["Service"]["checkTroubledBoxes"] = Effect.fn(
+    "T4SessionBoxManager.checkTroubledBoxes",
+  )(function* () {
+    yield* Effect.forEach(
+      [...boxesToCheck.keys()],
+      (boxId) =>
+        Effect.gen(function* () {
+          const box = yield* getBoxById(boxId);
+          if (box?.state === "running") yield* reconcileUnreachableRunningBox(boxId);
+          else boxesToCheck.delete(boxId);
+        }),
+      { concurrency: BROADCAST_CONCURRENCY, discard: true },
+    );
+  });
+
   const syncSecretsToSingleBox = Effect.fn("T4SessionBoxManager.syncSecretsToSingleBox")(function* (
     box: T4SessionBoxRow,
     payload: RemoteSecretsSyncRequest,
@@ -5609,7 +5840,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     const syncOnce = (t: SessionBoxTarget) =>
       Effect.tryPromise({
         try: async () => {
-          await agentSyncSecrets(t, effectivePayload);
+          await heardFrom(t.boxId, agentSyncSecrets(t, effectivePayload, options.answerTimeoutMs));
           return true;
         },
         catch: (cause) =>
@@ -5654,7 +5885,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     });
 
     let reconciledKind: string | null = null;
-    if (isTransientRelayConnectError(outcome.err)) {
+    const isUnanswered =
+      isRemoteSessionTransportError(outcome.err.cause) &&
+      outcome.err.cause.unansweredMs !== undefined;
+    if (isUnanswered || isTransientRelayConnectError(outcome.err)) {
       const nextCount = (consecutiveSecretSyncFailures.get(box.boxId) ?? 0) + 1;
       consecutiveSecretSyncFailures.set(box.boxId, nextCount);
       if (nextCount >= SECRET_SYNC_RECONCILE_THRESHOLD) {
@@ -6524,7 +6758,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       const box = yield* getBoxById(boxId);
       const target = box === null ? null : targetForRunningBox(box);
       if (box === null || target === null) return false;
-      const health = yield* tryPreviewPorts(() => agentHealth(target), boxId);
+      const health = yield* tryPreviewPorts(() => askHealth(target), boxId);
       // A box that lost its memory needs its whole bootstrap; this part would hide that.
       if (isHealthUnbootstrapped(health, verifiedBootstrapByBox.get(boxId), box.instanceId)) {
         return false;
@@ -7255,6 +7489,15 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             return { ok: false, reason: "recent_activity" } as const;
           }
         }
+        // Until it is set up again it gives no copy of its work. If that fails, it stops without one.
+        const restartedAt = parseSessionMetadataJson(box.sessionMetadataJson).agentRestartedAt;
+        if (
+          restartedAt !== undefined &&
+          boxesToCheck.has(box.boxId) &&
+          (yield* Clock.currentTimeMillis) - Date.parse(restartedAt) < SILENT_RESTART_MS
+        ) {
+          return { ok: false, reason: "machine_restarted" } as const;
+        }
         const refs = activeRefCounts.get(box.boxId) ?? 0;
         if (refs > 0) {
           return { ok: false, reason: `active_refs:${refs}` } as const;
@@ -7277,7 +7520,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       if (target !== null) {
         if (!opts?.force) {
           const health = yield* Effect.tryPromise({
-            try: () => agentHealth(target, 5_000),
+            try: () => askHealth(target, 5_000),
             catch: (cause) =>
               new T4SessionBoxError({
                 operation: "health",
@@ -7307,7 +7550,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           );
           if (!opts?.force) {
             const afterPtyCloseHealth = yield* Effect.tryPromise({
-              try: () => agentHealth(target, 5_000),
+              try: () => askHealth(target, 5_000),
               catch: (cause) =>
                 new T4SessionBoxError({
                   operation: "health",
@@ -7384,7 +7627,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
         if (target !== null) {
           const postHealth = yield* Effect.tryPromise({
-            try: () => agentHealth(target, 5_000),
+            try: () => askHealth(target, 5_000),
             catch: (cause) =>
               new T4SessionBoxError({
                 operation: "health",
@@ -7894,7 +8137,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             } else {
               // Forced cleanup: best-effort bounded pull without blocking deletion.
               const forceHealth = yield* Effect.tryPromise({
-                try: () => agentHealth(target, 2_000),
+                try: () => askHealth(target, 2_000),
                 catch: () => undefined,
               }).pipe(Effect.orElseSucceed(() => null));
               if (forceHealth !== null && forceHealth.ok) {
@@ -9890,7 +10133,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     }
 
     const postHealth = yield* Effect.tryPromise({
-      try: () => agentHealth(target, FAST_PATH_HEALTH_TIMEOUT_MS),
+      try: () => askHealth(target, fastHealthTimeoutMs),
       catch: (cause) =>
         new T4SessionBoxError({
           operation: "health-verify",
@@ -10139,7 +10382,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               let healthReachable = false;
               if (target !== null && !skipProbe) {
                 const healthAttempt = yield* Effect.tryPromise({
-                  try: () => agentHealth(target, FAST_PATH_HEALTH_TIMEOUT_MS),
+                  try: () => askHealth(target, fastHealthTimeoutMs),
                   catch: (cause) =>
                     new T4SessionBoxError({
                       operation: "health-check",
@@ -10282,6 +10525,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                     "health_failed_running",
                   );
                   runningNeedsHealthWaitAndRebootstrap = true;
+                  if (describedState === "running") yield* restartIfSilent(box, described);
                   if (described.privateIp && described.privateIp !== box.privateIp) {
                     const now = yield* nowIso;
                     yield* store
@@ -11306,6 +11550,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                         }
                         built = rebuilt;
                       } else if (recheckedState === "running" || recheckedState === "pending") {
+                        if (recheckedState === "running")
+                          yield* restartIfSilent(updated, rechecked);
                         if (rechecked.privateIp && rechecked.privateIp !== updated.privateIp) {
                           const now = yield* nowIso;
                           updated =
@@ -11940,7 +12186,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         }
 
         const healthAttempt = yield* Effect.tryPromise({
-          try: () => agentHealth(fastTarget, FAST_PATH_HEALTH_TIMEOUT_MS),
+          try: () => askHealth(fastTarget, fastHealthTimeoutMs),
           catch: (cause) =>
             new T4SessionBoxError({
               operation: "health-check",
@@ -13593,12 +13839,29 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           const failureMessage =
             combinedFailureParts.length > 0 ? combinedFailureParts.join("\n") : null;
 
-          const matched = classifySessionBoxInfraFailure({
-            message: failureMessage,
-            boxState: box.state,
-            boxError: box.error,
-            secretSyncFailCount: preSweepSecretSyncFails,
-          });
+          const runBeganAtMs =
+            shell.latestRunRequestedAt != null
+              ? DateTime.toEpochMillis(shell.latestRunRequestedAt)
+              : failedAtMs;
+          const restartedAtMs = Date.parse(parsedMeta.agentRestartedAt ?? "");
+          // The provider's words for a process that went down with the machine name no box.
+          const brokeOffAtRestart =
+            runBeganAtMs <= restartedAtMs &&
+            restartedAtMs <= failedAtMs &&
+            failedAtMs - restartedAtMs <= SILENT_RESTART_MS;
+          const matched =
+            classifySessionBoxInfraFailure({
+              message: failureMessage,
+              boxState: box.state,
+              boxError: box.error,
+              secretSyncFailCount: preSweepSecretSyncFails,
+            }) ??
+            (brokeOffAtRestart
+              ? {
+                  shortReason: "the machine was restarted",
+                  forceRebootstrapIfAlreadyHealthy: false,
+                }
+              : null);
           if (matched === null) {
             skipped.push({ threadId, reason: "non_infra_failure" });
             continue;
@@ -13911,7 +14174,10 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                   ),
                   updatedAt: nowIsoStr,
                 });
-                return { claimed: true as const };
+                return {
+                  claimed: true as const,
+                  isMachineRestarted: Date.parse(freshMeta.agentRestartedAt ?? "") >= runBeganAtMs,
+                };
               }),
             ).pipe(
               Effect.orElseSucceed(() => ({ claimed: false as const, reason: "metadata_error" })),
@@ -13922,7 +14188,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
               return;
             }
 
-            const recoveryText = `Note from t4, not the user: Your previous turn failed due to a Session Box infrastructure/proxy interruption (${matched.shortReason}). The Session Box has been verified healthy and re-bootstrapped automatically; check git status and pick up right where you left off.`;
+            const recoveryText = claimOutcome.isMachineRestarted
+              ? "Note from t4, not the user: The machine of your Session Box was restarted, because T3's agent on it had stopped answering. Commands and containers that were running have stopped, and files in RAM (/run, tmpfs) are gone. Files on disk are as they were. Check git status and go on where you left off."
+              : `Note from t4, not the user: Your previous turn failed due to a Session Box infrastructure/proxy interruption (${matched.shortReason}). The Session Box has been verified healthy and re-bootstrapped automatically; check git status and pick up right where you left off.`;
             const delivered = yield* sweepOptions
               .deliver({
                 target: freshShell,
@@ -15347,6 +15615,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     pollCredentialChangesAndBroadcast,
     syncDefaultsToRunningBoxes,
     syncPreviewPorts,
+    checkTroubledBoxes,
     syncSharedHomeFromBox,
     takeBoxFiles,
     openBoxFilesPort,

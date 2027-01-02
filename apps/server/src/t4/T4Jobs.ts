@@ -221,7 +221,11 @@ export const layer = Layer.effectDiscard(
           30_000,
           sessionBoxesOpt.value
             .syncPreviewPorts()
-            .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
+            .pipe(
+              Effect.ignoreCause({ log: true }),
+              Effect.andThen(sessionBoxesOpt.value.checkTroubledBoxes()),
+              Effect.ignoreCause({ log: true }),
+            ),
         ),
       );
       yield* scheduler.register(

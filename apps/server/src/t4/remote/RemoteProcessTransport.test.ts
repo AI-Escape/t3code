@@ -597,6 +597,43 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
     }
   });
 
+  it("tells a box that holds the connection without an answer from a T3 that stood still (AI-960)", async () => {
+    const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-tr-held-"));
+    const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "key.pem"));
+    let standStillMs = 0;
+    // In this process, so its wait stops T3's side too.
+    const server = NodeHttp.createServer(() => {
+      if (standStillMs > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, standStillMs);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as NodeNet.AddressInfo;
+    const ask = () =>
+      agentHealth(
+        {
+          boxId: "box-held",
+          client: "usa-rs",
+          privateIp: null,
+          directEndpoint: `http://127.0.0.1:${port}`,
+          relayProxyUrl: null,
+          privateKey: pair.privateKey,
+        },
+        50,
+      ).catch((error: unknown) => error as RemoteSessionTransportError);
+    try {
+      expect(await ask()).toMatchObject({ unansweredMs: 50 });
+      standStillMs = 1_200;
+      expect(await ask()).toMatchObject({ reason: "HTTP GET /health timed out after 50ms" });
+      expect(await ask()).not.toHaveProperty("unansweredMs");
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    expect(await ask()).not.toHaveProperty("unansweredMs");
+    NodeFS.rmSync(tmp, { recursive: true, force: true });
+  });
+
   it("streams files via agentFsWriteFile (direct, relay, empty, 413 early reject, idle timeout & abort)", async () => {
     const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-tr-writefile-"));
     const pair = ensureSessionBoxKeyPair(NodePath.join(tmp, "key.pem"));
@@ -859,7 +896,7 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
           );
         }
 
-        agent.state.rejectSecretsSyncWhenUnbootstrapped = true;
+        agent.state.rejectWhenUnbootstrapped = true;
         const syncErr = yield* Effect.promise(() =>
           agentSyncSecrets(target, { antigravityToken: "tok" }).then(
             () => null,
