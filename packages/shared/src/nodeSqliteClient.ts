@@ -258,6 +258,9 @@ const settingPragma = new RegExp(
   "i",
 );
 
+// How long a restart of the WAL waits for running reads; saves queue behind it meanwhile.
+const RESTART_WAIT_MS = 100;
+
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -302,6 +305,25 @@ const reportSetting = (entry, sql) => {
     : sql;
   parentPort.postMessage({ type: "setting", name: entry.setting, sql: applied });
 };
+// t4 fork: no statement runs between two messages, so only an open transaction is in the way.
+const restartLog = () => {
+  if (db === undefined || db.isTransaction) return { outcome: "not now" };
+  const startedAt = performance.now();
+  const timeout = db.prepare("PRAGMA busy_timeout").get().timeout;
+  const answer = (outcome, rest) => ({ outcome, heldMs: performance.now() - startedAt, ...rest });
+  try {
+    // Ours, not a setting of the caller: reportSetting would hand it to a replacement writer.
+    db.exec("PRAGMA busy_timeout = ${RESTART_WAIT_MS}");
+    const { busy, log } = db.prepare("PRAGMA wal_checkpoint(RESTART)").get();
+    if (!busy) return answer("done", { log });
+    // Without a length it did nothing, because the checkpoint thread is copying.
+    return log < 0 ? answer("not now") : answer("refused", { log });
+  } catch (error) {
+    return answer("refused", { error: describe(error).message });
+  } finally {
+    db.exec("PRAGMA busy_timeout = " + timeout);
+  }
+};
 const statements = new Map();
 // Why the open transaction's BEGIN failed. Its other statements may already be queued behind that
 // failure, and running them would commit each one on its own.
@@ -321,6 +343,14 @@ parentPort.on("message", (request) => {
       if (db !== undefined) db.close();
     } catch {}
     parentPort.close();
+    return;
+  }
+  if (request.type === "restart") {
+    parentPort.postMessage({ type: "restarted", ...restartLog() });
+    return;
+  }
+  if (request.type === "backstop") {
+    if (db !== undefined) db.exec(request.sql);
     return;
   }
   if (request.type === "end") {
@@ -514,6 +544,15 @@ interface WorkerSetting {
   readonly sql: string;
 }
 
+interface WriterRestart {
+  readonly type: "restarted";
+  /** "not now" cost nothing; "refused" waited for a reader in vain, or failed. */
+  readonly outcome: "done" | "refused" | "not now";
+  readonly heldMs?: number;
+  readonly log?: number;
+  readonly error?: string;
+}
+
 type WorkerReply =
   | {
       readonly id: number;
@@ -592,11 +631,13 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         readonly worker: NodeWorkerThreads.Worker;
         readonly connection: Connection;
         readonly started: Promise<WorkerStartup>;
+        readonly restartLog: Effect.Effect<WriterRestart>;
       }
     | undefined;
   let nextRequestId = 0;
   // Pragmas callers set on the writer, such as foreign_keys; a replacement starts with them.
   const settings = new Map<string, string>();
+  let backstop: string | undefined;
   let writerClosed = false;
 
   const start = () => {
@@ -609,7 +650,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         allowExtension: false,
         prepareCacheSize: 200,
         cacheSizeKb: options.cacheSizeKb,
-        settings: [...settings.values()],
+        settings: [...(backstop === undefined ? [] : [backstop]), ...settings.values()],
       },
     });
     // Send BEGIN and nested savepoints with the next statement; empty jobs need no worker round trip.
@@ -623,6 +664,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       announce = resolve;
     });
     let stoppedMessage: string | undefined;
+    let onRestarted: (reply: WriterRestart) => void = constVoid;
     const pending = new Map<
       number,
       {
@@ -636,6 +678,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       stoppedMessage = message;
       announce({ type: "unavailable", message });
       if (current?.worker === worker) current = undefined;
+      onRestarted({ type: "restarted", outcome: "not now" });
       for (const [id, request] of pending) {
         request.resume(
           request.endsTransaction
@@ -645,8 +688,9 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       }
       pending.clear();
     };
-    worker.on("message", (reply: WorkerReply | WorkerStartup | WorkerSetting) => {
+    worker.on("message", (reply: WorkerReply | WorkerStartup | WorkerSetting | WriterRestart) => {
       if ("type" in reply) {
+        if (reply.type === "restarted") return onRestarted(reply);
         if (reply.type === "setting") {
           if (options.role === "writer") {
             // Replay in the order last set: a qualified and a bare name can mean the same setting.
@@ -860,7 +904,13 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         return Effect.void;
       }),
     );
-    current = { worker, connection, started };
+    // Not a request: it must neither keep the process alive nor count as a write in onReply.
+    const restartLog = Effect.callback<WriterRestart>((resume) => {
+      onRestarted = (reply) => resume(Effect.succeed(reply));
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+      worker.postMessage({ type: "restart" });
+    });
+    current = { worker, connection, started, restartLog };
     return current;
   };
 
@@ -886,7 +936,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     void worker.terminate();
   };
 
-  return Effect.suspend((): Effect.Effect<Connection, SqlError> => {
+  const acquire = Effect.suspend((): Effect.Effect<Connection, SqlError> => {
     if (current === undefined && writerClosed) {
       return Effect.fail(failedWith({ message: `${label} is closed` }, "execute"));
     }
@@ -927,7 +977,23 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       },
     );
   });
+  return {
+    acquire,
+    restartLog: Effect.suspend(
+      () =>
+        current?.restartLog ??
+        Effect.succeed<WriterRestart>({ type: "restarted", outcome: "not now" }),
+    ),
+    /** A replacement writer starts with the last one set. */
+    setBackstop: (frames: number) => {
+      backstop = `PRAGMA wal_autocheckpoint = ${frames}`;
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+      current?.worker.postMessage({ type: "backstop", sql: backstop });
+    },
+  };
 });
+
+type WriterWorker = Effect.Success<ReturnType<typeof makeWorkerConnection>>;
 
 const startFailure = (error: SqlError) => {
   const cause = error.reason.cause;
@@ -944,7 +1010,7 @@ const makeReader = Effect.fnUntraced(function* (
   pool: { unavailable: boolean },
   cacheSizeKb: number | undefined,
 ) {
-  const acquire = yield* makeWorkerConnection({
+  const { acquire } = yield* makeWorkerConnection({
     filename,
     role: "reader",
     readOnly: true,
@@ -1008,10 +1074,16 @@ const CHECKPOINT_FRAMES = 4_000;
 // corruption. This targets a 30 s sync attempt; a pinned reader can delay sync indefinitely.
 const CHECKPOINT_MAX_AGE_MS = 30_000;
 const CHECKPOINT_NOTIFY_MS = 50;
-// If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
-// Sized well above CHECKPOINT_FRAMES because PASSIVE runs during active writes leave a tail that
-// grows the WAL across passes until a quiet gap lets it reset.
-const WRITER_BACKSTOP_FRAMES = 20_000;
+// t4 fork: constant reads can keep SQLite from ever starting the WAL again from the top, so from
+// this length on the writer restarts it between two saves. Never the checkpoint thread: a restart
+// syncs under SQLite's write lock, and a save that waits for it fails after 5 s (busy_timeout).
+// Another process that writes the same database can still hit that limit.
+const RESTART_FRAMES = 32_000;
+// If the checkpoint thread hangs, the writer checkpoints itself, delaying writes only. SQLite
+// compares this with the WAL's length, not with what is left to copy: above it, every save syncs.
+const WRITER_BACKSTOP_FRAMES = 200_000;
+// Once the checkpoint thread has stopped, nothing else copies the WAL.
+const WRITER_ALONE_FRAMES = 20_000;
 
 const checkpointWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -1021,6 +1093,27 @@ let frames;
 let passive;
 let deadline;
 let lastAttempt = 0;
+// t4 fork: when to ask for a restart of the WAL. Each refusal doubles the new frames to wait for.
+let asked = false;
+let restartAt = workerData.restartFrames;
+let restartGap = workerData.frames;
+const wantsRestart = ({ log, checkpointed }) => {
+  if (asked) return false;
+  if (log >= 0 && log < workerData.restartFrames) {
+    restartAt = workerData.restartFrames;
+    restartGap = workerData.frames;
+  }
+  asked = log >= restartAt && log - checkpointed < workerData.frames;
+  return asked;
+};
+const restarted = (outcome) => {
+  asked = false;
+  if (outcome === "not now") return;
+  if (outcome === "done") restartGap = workerData.frames;
+  // The WAL keeps its old length until the next save, so a restart that worked has to wait too.
+  restartAt = frames.get().log + restartGap;
+  if (outcome === "refused") restartGap = Math.min(restartGap * 2, workerData.restartFrames);
+};
 const check = (force) => {
   if (db === undefined) {
     db = new DatabaseSync(workerData.filename);
@@ -1047,18 +1140,25 @@ const check = (force) => {
     deadline = undefined;
   }
   // Retry even if a reader pinned frame zero and writes have stopped.
-  if (pending) deadline ??= setTimeout(() => run(true), workerData.maxAgeMs);
+  if (pending) deadline ??= setTimeout(() => run(check, true), workerData.maxAgeMs);
   else lastAttempt = 0;
-  parentPort.postMessage({ type: "checked", log: state.log, checkpointed: state.checkpointed });
+  parentPort.postMessage({
+    type: "checked",
+    log: state.log,
+    checkpointed: state.checkpointed,
+    restart: wantsRestart(state),
+  });
 };
-const run = (force) => {
+const run = (step, input) => {
   try {
-    check(force);
+    step(input);
   } catch (error) {
     parentPort.postMessage({ type: "failed", message: String(error && error.message ? error.message : error) });
   }
 };
-parentPort.on("message", () => run(false));
+parentPort.on("message", (message) =>
+  message.type === "restarted" ? run(restarted, message.outcome) : run(check, false),
+);
 `;
 
 const sqliteVersion = () => {
@@ -1071,7 +1171,11 @@ const sqliteVersion = () => {
 };
 
 // Returns the writer's per-statement notification, or undefined when the writer checkpoints alone.
-const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
+const startCheckpointWorker = Effect.fnUntraced(function* (
+  filename: string,
+  writer: WriterWorker,
+  spanAttributes: Record<string, unknown> | undefined,
+) {
   const warn = (reason: string) =>
     Effect.logWarning("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL", {
       reason,
@@ -1090,6 +1194,7 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
         workerData: {
           filename,
           frames: CHECKPOINT_FRAMES,
+          restartFrames: RESTART_FRAMES,
           maxAgeMs: CHECKPOINT_MAX_AGE_MS,
         },
       }),
@@ -1105,15 +1210,39 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
     if (stopped) return;
     stopped = true;
     void worker.terminate();
+    writer.setBackstop(WRITER_ALONE_FRAMES);
     runFork(warn(reason));
   };
-  worker.on("message", (message: { readonly type?: unknown; readonly message?: unknown }) => {
-    if (message?.type === "failed") stop(String(message.message));
-  });
+  // Without db.system.name, or the trace file would sample it like any fast statement.
+  const restartLog = writer.restartLog.pipe(
+    Effect.tap(({ type, outcome, heldMs, log, error }) => {
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
+      if (!stopped) worker.postMessage({ type, outcome });
+      return Effect.annotateCurrentSpan({
+        "db.wal_restart.outcome": outcome,
+        ...(heldMs !== undefined && { "db.wal_restart.held_ms": heldMs }),
+        ...(log !== undefined && { "db.wal_restart.frames": log }),
+        ...(error !== undefined && { "db.wal_restart.error": error }),
+      });
+    }),
+    Effect.withSpan("SqliteClient.restartWal", { root: true, attributes: spanAttributes }),
+  );
+  worker.on(
+    "message",
+    (message: {
+      readonly type?: unknown;
+      readonly message?: unknown;
+      readonly restart?: unknown;
+    }) => {
+      if (message?.type === "failed") stop(String(message.message));
+      if (message?.restart === true && !stopped) runFork(restartLog);
+    },
+  );
   worker.on("error", (cause) => stop(cause.message));
   worker.on("exit", (code) => stop(`exited with code ${code}`));
   // Attaching the "message" listener starts and re-refs the worker port, so unref after listeners are registered.
   worker.unref();
+  writer.setBackstop(WRITER_BACKSTOP_FRAMES);
   yield* Effect.addFinalizer(() =>
     Effect.promise(() => {
       stopped = true;
@@ -1288,7 +1417,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
     ? yield* sqliteCacheSizeKbConfig.pipe(Effect.orElseSucceed(() => DEFAULT_SQLITE_CACHE_SIZE_KB))
     : undefined;
   let checkpointAfterWrite: (() => void) | undefined;
-  const writerConnection: Effect.Effect<Connection, SqlError> = writerWorker
+  const writerThread = writerWorker
     ? yield* makeWorkerConnection({
         filename: options.filename,
         role: "writer",
@@ -1296,19 +1425,17 @@ const make = Effect.fn("makeWithDatabase")(function* (
         cacheSizeKb,
         onReply: () => checkpointAfterWrite?.(),
       })
-    : Effect.succeed(yield* makeConnection);
+    : undefined;
+  const writerConnection = writerThread?.acquire ?? Effect.succeed(yield* makeConnection);
   // Opening now fails the layer for a file that is not a database, not its first query.
-  const opened = yield* writerConnection;
+  yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
-  if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
-    if (checkpointAfterWrite !== undefined) {
-      yield* opened.executeUnprepared(
-        `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
-        [],
-        undefined,
-      );
-    }
+  if (writerThread !== undefined && options.readonly !== true) {
+    checkpointAfterWrite = yield* startCheckpointWorker(
+      options.filename,
+      writerThread,
+      options.spanAttributes,
+    );
   }
   const readerPool = { unavailable: false };
   const readers =
