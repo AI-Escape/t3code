@@ -3972,6 +3972,11 @@ export class T4SessionBoxManager extends Context.Service<
      * a saved copy or with another thread on it stays. Fails when a box could not be ended.
      */
     readonly endEmptyBoxes: (threadId: string) => Effect.Effect<void, T4SessionBoxError>;
+    /**
+     * Makes an ended box hibernated again, so that the next start makes a machine from its saved copy
+     * (AI-956). Null when that copy cannot be used. Starts nothing itself.
+     */
+    readonly reopenBox: (boxId: string) => Effect.Effect<T4SessionBoxRow | null, T4SessionBoxError>;
     readonly reap: (options?: ReapOptions) => Effect.Effect<ReapResult>;
     readonly sweepSpotReclaimResumes: <
       TThread extends SpotReclaimResumeThreadShell = OrchestrationV2ThreadShell,
@@ -7585,6 +7590,28 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       }),
     );
 
+  /** Without the flags that were about a disk which is gone. */
+  const metadataWithoutDisk = (
+    box: T4SessionBoxRow,
+  ): Pick<T4SessionBoxStore.T4SessionBoxPatch, "sessionMetadataJson"> => {
+    const metadata = parseSessionMetadataJson(box.sessionMetadataJson);
+    const hadMigrationFlag = metadata.needsOnDemandMigration === true;
+    const hadPreserveArtifacts = metadata.preserveLocalArtifactsOnNextWake === true;
+    if (!hadMigrationFlag && !hadPreserveArtifacts) return {};
+    let sessionMetadataJson = box.sessionMetadataJson ?? null;
+    if (hadMigrationFlag) {
+      sessionMetadataJson = mergeNeedsOnDemandMigration(sessionMetadataJson, box.threadId, false);
+    }
+    if (hadPreserveArtifacts) {
+      sessionMetadataJson = mergePreserveLocalArtifactsOnNextWake(
+        sessionMetadataJson,
+        box.threadId,
+        false,
+      );
+    }
+    return { sessionMetadataJson };
+  };
+
   const hibernateBoxUnlocked = Effect.fn("T4SessionBoxManager.hibernateBoxUnlocked")(function* (
     box: T4SessionBoxRow,
     opts?: { readonly pricingMode?: SessionBoxPricingMode },
@@ -7673,20 +7700,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       current.boxId,
       Effect.gen(function* () {
         const latestForMeta = (yield* getBoxById(current.boxId)) ?? current;
-        const metaBeforeHib = parseSessionMetadataJson(latestForMeta.sessionMetadataJson);
-        const hadMigrationFlag = metaBeforeHib.needsOnDemandMigration === true;
-        const hadPreserveArtifacts = metaBeforeHib.preserveLocalArtifactsOnNextWake === true;
-        let nextMetaJson = latestForMeta.sessionMetadataJson;
-        if (hadMigrationFlag) {
-          nextMetaJson = mergeNeedsOnDemandMigration(nextMetaJson, latestForMeta.threadId, false);
-        }
-        if (hadPreserveArtifacts) {
-          nextMetaJson = mergePreserveLocalArtifactsOnNextWake(
-            nextMetaJson,
-            latestForMeta.threadId,
-            false,
-          );
-        }
         yield* store
           .updateBox(current.boxId, {
             state: "hibernated",
@@ -7694,9 +7707,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
             instanceId: null,
             privateIp: null,
             ...(opts?.pricingMode !== undefined ? { pricingMode: opts.pricingMode } : {}),
-            ...(hadMigrationFlag || hadPreserveArtifacts
-              ? { sessionMetadataJson: nextMetaJson }
-              : {}),
+            ...metadataWithoutDisk(latestForMeta),
             updatedAt: now,
           })
           .pipe(Effect.ignore);
@@ -8010,7 +8021,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           yield* store
             .updateBox(box.boxId, {
               state: "terminated",
-              terminatedAt: now,
+              // A second end keeps the time: work done here since the first must still count (AI-956).
+              terminatedAt: box.state === "terminated" ? (box.terminatedAt ?? now) : now,
               instanceId: null,
               privateIp: null,
               attachedThreadsJson: null,
@@ -8085,6 +8097,56 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
     yield* Effect.forEach(boxes, (box) => endEmptyBox(box, threadId), { discard: true });
   });
+
+  const reopenBox: T4SessionBoxManager["Service"]["reopenBox"] = Effect.fn(
+    "T4SessionBoxManager.reopenBox",
+  )(
+    function* (boxId) {
+      const box = yield* getBoxById(boxId);
+      if (box === null || box.state !== "terminated") return box;
+      const safety = yield* verifySnapshotSafeForHibernation(box);
+      if (!safety.safe) {
+        yield* Effect.logWarning("t4 session box cannot be opened again", {
+          boxId,
+          threadId: box.threadId,
+          reason: safety.reason,
+        });
+        return null;
+      }
+      const now = yield* nowIso;
+      // `lastActiveAt` stays: a later one would make the saved copy look too old for the next start.
+      const reopened = yield* withBoxMetaLock(
+        boxId,
+        Effect.gen(function* () {
+          const latest = (yield* getBoxById(boxId)) ?? box;
+          return yield* store.updateBox(boxId, {
+            state: "hibernated",
+            hibernatedAt: now,
+            terminatedAt: null,
+            ...metadataWithoutDisk(latest),
+            updatedAt: now,
+          });
+        }),
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new T4SessionBoxError({
+              operation: "reopen",
+              boxId,
+              reason: "the box's record could not be saved",
+              cause,
+            }),
+        ),
+      );
+      yield* Effect.logInfo("t4 session box opened again from its saved copy", {
+        boxId,
+        threadId: box.threadId,
+        endedAt: box.terminatedAt,
+      });
+      return reopened;
+    },
+    (reopen, boxId) => withBoxLock(boxId, reopen),
+  );
 
   /** Hibernates a box only if it is still stopped once its lock is held: it may have woken since. */
   const hibernateStoppedBox = (
@@ -8247,6 +8309,14 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         describeAllMachines !== undefined && all.some(shouldAskAws)
           ? yield* lookUpStoppedBoxes(describeAllMachines)
           : null;
+
+      const hasExpiredCopy = (
+        box: T4SessionBoxRow,
+      ): box is T4SessionBoxRow & { readonly snapshotPath: string } =>
+        box.state === "terminated" &&
+        box.snapshotPath !== null &&
+        box.terminatedAt !== null &&
+        nowMs - Date.parse(box.terminatedAt) >= retentionMs;
 
       const sweepBox = Effect.fnUntraced(function* (box: T4SessionBoxRow) {
         if ((wakingBoxCounts.get(box.boxId) ?? 0) > 0) {
@@ -8519,21 +8589,26 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           );
           if (outcome.ok) hibernated.push(box.boxId);
           else skipped.push({ boxId: box.boxId, reason: outcome.reason ?? "hibernate_refused" });
-        } else if (box.state === "terminated") {
-          const termMs = box.terminatedAt ? Date.parse(box.terminatedAt) : NaN;
-          if (box.snapshotPath && Number.isFinite(termMs) && nowMs - termMs >= retentionMs) {
-            if (tryRemoveFileSync(box.snapshotPath)) {
-              prunedSnapshots += 1;
-            }
-            yield* Effect.promise(() => removeHomeFileList(listDir, box.boxId));
-            yield* store
-              .updateBox(box.boxId, {
-                snapshotPath: null,
-                snapshotSha256: null,
-                updatedAt: now,
-              })
-              .pipe(Effect.ignore);
-          }
+        } else if (hasExpiredCopy(box)) {
+          // The pass read its list before it stopped other boxes, and this one may be open again.
+          yield* withBoxLockIfFree(
+            box.boxId,
+            Effect.gen(function* () {
+              const fresh = yield* getBoxById(box.boxId);
+              if (fresh === null || !hasExpiredCopy(fresh)) return;
+              if (tryRemoveFileSync(fresh.snapshotPath)) {
+                prunedSnapshots += 1;
+              }
+              yield* Effect.promise(() => removeHomeFileList(listDir, box.boxId));
+              yield* store
+                .updateBox(box.boxId, {
+                  snapshotPath: null,
+                  snapshotSha256: null,
+                  updatedAt: now,
+                })
+                .pipe(Effect.ignore);
+            }),
+          );
         }
       });
       yield* Effect.forEach(all, sweepBox, { concurrency: stopConcurrency, discard: true });
@@ -15393,6 +15468,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     hibernateBox,
     terminateBox,
     endEmptyBoxes,
+    reopenBox,
     reap,
     sweepSpotReclaimResumes,
     sweepSessionBoxInfraFailures,

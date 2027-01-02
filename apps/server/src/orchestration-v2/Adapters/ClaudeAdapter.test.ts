@@ -8970,6 +8970,13 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
         yield* h.claude.emitAndWait(wakeNotification);
         if (emptyLevel === "after") yield* h.claude.emitAndWait(F.bgTasksChanged([]));
         assert.isFalse(yield* h.hasPendingBackgroundWork);
+        // t4 fork (AI-856): a limit stop is told to the parent once only notices are left.
+        yield* h.harness.awaitMatchingEvent(
+          () =>
+            h.publishedRoster().length === taskIds.length &&
+            h.publishedRoster().every((t) => t.ended === true),
+          "a list of ended commands only",
+        );
 
         yield* h.claude.emitAndWait(wakeTurnInit);
         yield* h.startWakeTurn("Background task completed.", {
@@ -10612,7 +10619,7 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
         (e) =>
           e.type === "provider_thread.updated" &&
           e.providerThread.pendingBackgroundTasks?.some(
-            (t) => t.taskId === TASK_ID && t.kind === "background_task",
+            (t) => t.taskId === TASK_ID && t.kind === "background_task" && t.ended === true,
           ) === true,
       );
       assert.isAtLeast(owedAt, 0);
