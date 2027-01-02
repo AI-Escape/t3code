@@ -90,6 +90,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { sessionBoxForThread } from "../t4/remote/sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "../t4/remote/T4SessionBoxManager.ts";
+import { decidedStop } from "../t4/t4Notes.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
@@ -1896,9 +1897,9 @@ const make = Effect.gen(function* () {
     "ThreadManagementService.forceStopThread",
   )(
     function* (input) {
-      // Under the thread lock no new run can be created between the check and the kill. The
-      // settlement below dispatches, which takes that lock itself, so it runs after release.
-      const { providerThreads, providerTurn, target, killed } = yield* threadDispatch.withLock(
+      // Under the thread lock no new run can be created between the check, the kill and the
+      // settlement, and a restart waiting for the lock sees that the run was stopped.
+      const { providerThreads, target, killed } = yield* threadDispatch.withLock(
         input.threadId,
         Effect.gen(function* () {
           const records = yield* orchestrator.getThreadRecords(
@@ -1947,7 +1948,37 @@ const make = Effect.gen(function* () {
                 );
           // Shared scopes are never tracked per thread, so this only kills the thread's own agent.
           const killed = yield* agentScope.kill(input.threadId);
-          return { providerThreads: records.providerThreads, providerTurn, target, killed };
+          // A run that already ended may still hold background work; settling it is a no-op otherwise.
+          if (target !== undefined) {
+            const commandId = CommandId.make(
+              `server:force-stop:${target.id}:${yield* Clock.currentTimeMillis}`,
+            );
+            yield* orchestrator.settleForceStop({
+              run: target,
+              reason: FORCE_STOP_REASON,
+              settlement:
+                providerTurn !== undefined
+                  ? {
+                      type: "thread.background-work.settle",
+                      commandId,
+                      threadId: input.threadId,
+                      providerThreadId: providerTurn.providerThreadId,
+                      providerTurnId: providerTurn.id,
+                      reason: FORCE_STOP_REASON,
+                    }
+                  : isActiveRun(target)
+                    ? {
+                        type: "run.interrupt",
+                        commandId,
+                        threadId: input.threadId,
+                        runId: target.id,
+                        reason: FORCE_STOP_REASON,
+                        allowAlreadySettled: true,
+                      }
+                    : undefined,
+            });
+          }
+          return { providerThreads: records.providerThreads, target, killed };
         }),
       );
       const sessionIds = new Set(
@@ -1957,33 +1988,6 @@ const make = Effect.gen(function* () {
             : [],
         ),
       );
-      // A run that already ended may still hold background work; settling it is a no-op otherwise.
-      const run = target;
-      if (run !== undefined) {
-        const active = isActiveRun(run);
-        const commandId = CommandId.make(
-          `server:force-stop:${run.id}:${yield* Clock.currentTimeMillis}`,
-        );
-        yield* providerTurn === undefined && !active
-          ? Effect.void
-          : providerTurn === undefined
-            ? orchestrator.dispatch({
-                type: "run.interrupt",
-                commandId,
-                threadId: input.threadId,
-                runId: run.id,
-                reason: FORCE_STOP_REASON,
-                allowAlreadySettled: true,
-              })
-            : orchestrator.dispatch({
-                type: "thread.background-work.settle",
-                commandId,
-                threadId: input.threadId,
-                providerThreadId: providerTurn.providerThreadId,
-                providerTurnId: providerTurn.id,
-                reason: FORCE_STOP_REASON,
-              });
-      }
       const ownProviderThreadIds = providerThreads.flatMap((providerThread) =>
         providerThread.appThreadId === input.threadId ? [providerThread.id] : [],
       );
@@ -2300,6 +2304,17 @@ const make = Effect.gen(function* () {
     );
   };
 
+  /** t4 fork (AI-902): its stalled turn was cut, and the note that restarts it may be on its way. */
+  const wasCutByStallGuard = Effect.fnUntraced(function* (child: ProjectionRecords<"runs">) {
+    const latestRun = child.runs.findLast((run) => run.status !== "queued");
+    if (child.thread.deletedAt !== null || latestRun?.status !== "interrupted") return false;
+    const { turnItems } = yield* orchestrator.getThreadRecords(child.thread.id, ["turnItems"], {
+      turnItemTypes: ["run_interrupt_request"],
+      turnItemRunIds: [latestRun.id],
+    });
+    return turnItems.length > 0 && decidedStop(turnItems) === undefined;
+  });
+
   const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = Effect.fn(
     "ThreadManagementService.stopDelegatedTasks",
   )(function* (input) {
@@ -2370,7 +2385,7 @@ const make = Effect.gen(function* () {
               turnItemStatuses: ["pending", "running", "waiting"],
             },
           );
-          shouldStop = childNeedsStop(child);
+          shouldStop = childNeedsStop(child) || (yield* wasCutByStallGuard(child));
           hasAppOwnedChildren = child.subagents.some(
             (childTask) => childTask.origin === "app_owned",
           );
