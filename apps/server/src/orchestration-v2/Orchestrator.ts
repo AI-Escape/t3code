@@ -168,6 +168,8 @@ import {
   postedQuestionCall,
 } from "../t4/questionBrief.ts";
 import { accountPoolBlockedUntil } from "../t4/limitCapacity.ts";
+import { currentBriefFor } from "../t4/rmBrief.ts";
+import { readTogether, usersWordsFirst } from "../t4/rmWaitingMessages.ts";
 // t4 fork: codexAccounts, Session Box per-box Codex session IDs (AI-770).
 import { bookedLogin } from "../t4/limitResumePace.ts";
 import {
@@ -284,6 +286,7 @@ import {
   cardAnswerQueuePosition,
   isAutomaticCompletionRun,
   queuedRunsInDeliveryOrder,
+  usersWordQueuePosition,
 } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
@@ -3007,6 +3010,75 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return true;
   });
 
+  // t4 fork (AI-901): a release manager reads its waiting messages together. Unknown counts as no.
+  const isReleaseManager = (threadId: ThreadId) =>
+    t4Store === undefined
+      ? Effect.succeed(false)
+      : t4Store.releaseManagers([threadId]).pipe(
+          Effect.map((found) => found.size > 0),
+          Effect.orElseSucceed(() => false),
+        );
+  // Waiting runs whose message another run reads. They never ran, so nothing follows from their end.
+  const readByAnotherRun = new Set<RunId>();
+
+  /** The first message of a release manager's turn with the others it takes along, and their events. */
+  const takeWaitingMessages = Effect.fn("Orchestrator.takeWaitingMessages")(function* (
+    projection: OrchestrationV2ThreadProjection,
+    firstRun: OrchestrationV2Run,
+    now: DateTime.Utc,
+  ) {
+    const waiting = queuedRunsInDeliveryOrder(projection).flatMap((run) => {
+      const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+      return message === undefined
+        ? []
+        : [{ run, message, modelSelection: queuedRunModelSelection(projection, run) }];
+    });
+    const first = waiting.find(({ run }) => run.id === firstRun.id);
+    if (first === undefined || t4Store === undefined) return undefined;
+    const brief = yield* currentBriefFor(
+      { id: projection.thread.id, projectId: projection.thread.projectId },
+      projectionStore.getShellSnapshot,
+    ).pipe(
+      Effect.provideService(T4Store.T4Store, t4Store),
+      // The turn starts without the line then; the release manager reads its queue itself.
+      Effect.catch((cause) =>
+        Effect.logWarning("t4: could not read a release manager's queue line", { cause }).pipe(
+          Effect.as(""),
+        ),
+      ),
+    );
+    const { message, others } = readTogether({
+      first,
+      behind: waiting.filter(
+        ({ run }) => run.id !== firstRun.id && !pullRequestWatchWakeAwaitsRead(projection, run),
+      ),
+      brief,
+      now: DateTime.toEpochMillis(now),
+    });
+    if (message === first.message) return undefined;
+    const update = (payload: OrchestrationV2ConversationMessage) => ({
+      type: "message.updated" as const,
+      threadId: projection.thread.id,
+      runId: firstRun.id,
+      ...(firstRun.rootNodeId === null ? {} : { nodeId: firstRun.rootNodeId }),
+      providerInstanceId: firstRun.providerInstanceId,
+      occurredAt: now,
+      payload: { ...payload, runId: firstRun.id, nodeId: firstRun.rootNodeId, updatedAt: now },
+    });
+    return {
+      message,
+      runIds: others.map(({ run }) => run.id),
+      events: [
+        update(message),
+        // Like Send now: a wait on one of these runs follows its message into the run that reads it.
+        ...others.flatMap((other) => [
+          ...queuedRunCancellationEvents(projection, other.run, now),
+          update(other.message),
+        ]),
+      ],
+    };
+  });
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(function* (
     threadId: ThreadId,
     options?: {
@@ -3043,6 +3115,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (yield* cancelStaleQuestionWakes(projection)) {
         projection = yield* readCommandProjection(threadId, recentRuns);
       }
+      // A message the user picks by hand starts alone.
+      const readsTogether =
+        options?.queuedRunId === undefined &&
+        projection.runs.some((run) => run.status === "queued") &&
+        (yield* isReleaseManager(threadId));
       let storedQueuedRun: OrchestrationV2Run | undefined;
       if (options?.queuedRunId !== undefined) {
         storedQueuedRun = projection.runs.find(
@@ -3063,7 +3140,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const limitNow = options?.userStarted === true ? undefined : yield* DateTime.now;
           let cancelledStaleWake = false;
           storedQueuedRun = undefined;
-          for (const candidate of queuedRunsInDeliveryOrder(projection)) {
+          const ordered = queuedRunsInDeliveryOrder(projection);
+          for (const candidate of readsTogether
+            ? usersWordsFirst(ordered, projection.messages)
+            : ordered) {
             if (
               candidate.queueHeld === true ||
               pullRequestWatchWakeAwaitsRead(projection, candidate)
@@ -3117,7 +3197,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (storedQueuedRun === undefined) {
         return;
       }
-      const queuedMessage = projection.messages.find(
+      const storedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
@@ -3240,7 +3320,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         rootNode === undefined ||
         attempt === undefined ||
-        queuedMessage === undefined ||
+        storedMessage === undefined ||
         storedProviderThread === undefined ||
         (rootNode.checkpointScopeId !== null && storedCheckpointScope === undefined)
       ) {
@@ -3250,6 +3330,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Queued run ${queuedRun.id} is missing projection state.`,
         });
       }
+      const taken = readsTogether
+        ? yield* takeWaitingMessages(projection, queuedRun, yield* DateTime.now)
+        : undefined;
+      const queuedMessage = taken?.message ?? storedMessage;
       // A scheduled delivery starts on the thread's current pick, so /goal must suit that provider.
       yield* ensureGoalCommandSupported(
         { commandId, type: "message.dispatch" },
@@ -3768,6 +3852,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? {}
             : { idleCompaction: queuedMessage.idleCompaction }),
         }),
+        // A message that first failed to steer already has an item; it must say what is read now.
+        ...(taken === undefined || legacyQueuedTurnItem === undefined
+          ? {}
+          : {
+              text: queuedMessage.text,
+              createdBy: queuedMessage.createdBy,
+              creationSource: queuedMessage.creationSource,
+              senderThreadId: queuedMessage.senderThreadId,
+              linkedSender: queuedMessage.linkedSender,
+            }),
         ...(freshContext ? { freshContext: true } : {}),
         providerThreadId: queuedProviderThread.id,
         inputIntent: "queued_turn",
@@ -3869,8 +3963,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const detachReason = freshContext
         ? FRESH_CONTEXT_DETACH_REASON
         : "Provider or model selection changed.";
+      for (const runId of taken?.runIds ?? []) readByAnotherRun.add(runId);
       yield* writeSystemEvents(
         [
+          ...(taken?.events ?? []),
           ...(selectionChanged
             ? [
                 {
@@ -4048,6 +4144,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             request: { type: "provider-turn.start", runId: queuedRun.id },
           },
         ],
+      ).pipe(
+        Effect.onError(() =>
+          Effect.sync(() => {
+            for (const runId of taken?.runIds ?? []) readByAnotherRun.delete(runId);
+          }),
+        ),
       );
     });
     return yield* start().pipe(
@@ -9750,6 +9852,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       let earlyQueuePosition: number | undefined;
       if (carriesCardAnswer(command.messageId)) {
         earlyQueuePosition = cardAnswerQueuePosition(projection, incomingMessage);
+      } else if (
+        command.createdBy === "user" &&
+        command.scheduledTaskId === undefined &&
+        (yield* isReleaseManager(command.threadId))
+      ) {
+        earlyQueuePosition = usersWordQueuePosition(projection);
       } else if (command.steerFollowUpAfterRunOrdinal !== undefined) {
         const afterRunOrdinal = command.steerFollowUpAfterRunOrdinal;
         const steerOrdinal =
@@ -21130,6 +21238,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const run = stored.event.payload;
         // Stop holds a queued run, delegated or not, which can leave the parent's task settled.
         const held = run.status === "queued" && run.queueHeld === true;
+        if (run.status === "cancelled" && readByAnotherRun.delete(run.id)) return false;
         if (String(stored.commandId).startsWith("command:runtime-reconcile:")) return held;
         return (
           held ||

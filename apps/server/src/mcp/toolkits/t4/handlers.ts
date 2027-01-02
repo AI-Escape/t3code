@@ -35,6 +35,7 @@ import * as T4Delivery from "../../../t4/T4Delivery.ts";
 import * as T4Facts from "../../../t4/T4Facts.ts";
 import * as FyiDigest from "../../../t4/fyiDigest.ts";
 import * as T4Ledger from "../../../t4/T4Ledger.ts";
+import { releaseManagerBriefFor } from "../../../t4/rmBrief.ts";
 import * as T4Releases from "../../../t4/T4Releases.ts";
 import * as T4ReplyWatch from "../../../t4/T4ReplyWatch.ts";
 import * as T4RunWatch from "../../../t4/T4RunWatch.ts";
@@ -623,7 +624,7 @@ const handoff = Effect.fn("t4.handoff")(function* (input: HandoffInput) {
   }
   const rmBrief =
     targetIsRm && target !== undefined
-      ? yield* T4Releases.releaseManagerBriefFor(target, world, ask ? me : undefined)
+      ? yield* releaseManagerBriefFor(target, world, ask ? me : undefined)
       : "";
   const header = rmBrief + handoffHeader(me, labels) + userWord;
   // done + ask replaces the inbound entry. Keep the owner's PR when the reply omits it, mentions

@@ -8,6 +8,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import { carriesCardAnswer } from "../t4/answerReceipts.ts";
+import { isUsersWord } from "../t4/rmWaitingMessages.ts";
 
 // Stored queue positions only order runs within one of these lanes; nothing keeps them comparable
 // across lanes, so each lane is ordered by itself. A card answer is first in its lane
@@ -84,24 +85,39 @@ export function queuedRunsInDeliveryOrder(
   }
 }
 
-/**
- * The place of a card answer: after the answers of its lane that still wait, else first. A goal
- * command that is first stays first, as it can have stopped a turn to apply next.
- */
-export function cardAnswerQueuePosition(
+/** The place behind the waiting messages of the same lane that go ahead, else the first. */
+function queuePositionBehind(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
-  answer: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion" | "notification">,
+  incoming: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion" | "notification">,
+  goesAhead: (message: OrchestrationV2ConversationMessage, index: number) => boolean,
 ): number {
   const messages = new Map(projection.messages.map((message) => [message.id, message]));
   const waiting = queuedRunsInDeliveryOrder(projection).flatMap((run) => {
     const message = messages.get(run.userMessageId);
-    return message !== undefined && queueLane(message) === queueLane(answer)
+    return message !== undefined && queueLane(message) === queueLane(incoming)
       ? [{ run, message }]
       : [];
   });
-  const ahead = waiting.filter(
-    ({ message }, index) =>
-      carriesCardAnswer(message.id) || (index === 0 && parseGoalCommand(message) !== null),
-  );
+  const ahead = waiting.filter(({ message }, index) => goesAhead(message, index));
   return Math.max(0, ...ahead.map(({ run }) => run.queuePosition ?? run.ordinal)) + 1;
 }
+
+/**
+ * The place of a card answer: after the answers of its lane that still wait, else first. A goal
+ * command that is first stays first, as it can have stopped a turn to apply next.
+ */
+export const cardAnswerQueuePosition = (
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  answer: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion" | "notification">,
+): number =>
+  queuePositionBehind(
+    projection,
+    answer,
+    (message, index) =>
+      carriesCardAnswer(message.id) || (index === 0 && parseGoalCommand(message) !== null),
+  );
+
+/** The place of what the user types to a release manager: after their own earlier words (AI-901). */
+export const usersWordQueuePosition = (
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+): number => queuePositionBehind(projection, {}, isUsersWord);

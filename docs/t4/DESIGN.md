@@ -469,7 +469,7 @@ them told the user three times that it waited for an answer it already had.
 - **Answers keep their order, and a `/goal` that is first stays first.** It can have stopped a turn so
   that nothing else runs under the old goal.
 - **A typed message keeps its place.** The session does not wait for it, and the composer shows the line
-  with "Send now" beside it.
+  with "Send now" beside it. In a release manager's thread it goes first (AI-901).
 
 ## A stopped release manager can change its model (AI-871)
 
@@ -495,6 +495,30 @@ of the 29 waiting messages named that model themselves, and moving the thread al
 - **The card lists only models with known quota; a typed name may also be unknown.** What T3 reports for
   Gemini has no quota, because t4's clients do not give it the Google login, so the dashboard's own
   reading is used.
+
+## A release manager reads what waits together (AI-901)
+
+T3 starts one turn per waiting message, and a turn of USA-RS's release manager costs up to 50 seconds
+before and after the work (saving the files, starting the session). On January 1, 2027, 33 messages came
+in half an hour and 17 were read, so the last ones waited for an hour. It fed itself: once a message has
+waited for five minutes, T3 steers no new request into the running turn, so those joined the line too.
+
+- **The first waiting message starts the turn with the text of all** (`rmWaitingMessages.ts`). The runs of
+  the others are cancelled in the same write, so a crash leaves either the old line or the joined turn.
+  Their messages move to the joined run, as with "Send now", so `t3_thread_wait` on one of them follows it.
+- **Nothing in the ledger changes.** An answer settles what its thread asked, whatever turn read it. The
+  joined message has no sender for that reason; each part names its own.
+- **What the user wrote goes first and alone**: typed, a card's answer, or notes saved while the release
+  manager was stopped. Joined with 20 handoffs, a "stop" would be read last.
+- **A message that T3 follows by its run keeps its turn**: a wake, a notification, a helper's result, a
+  required output, a fresh session, another model. So does one with files, or with a slash command.
+- **48,000 characters a turn.** A turn that fails before the provider got its message brings it along
+  whole only up to 64,000 bytes (`handoffBudget.ts`). What does not fit waits for the next turn, and
+  nothing behind it overtakes it.
+- **The queue line is read when the turn starts.** The line of each message said what was true when it was
+  sent, 50 times over. If it can't be read, the turn starts without it.
+- **Only for release managers.** Of 400 other threads that day, 24 had a message waiting behind another, and
+  most of those were finished helpers, which T3 already joins.
 
 ## A wake that is right only at its time (AI-889)
 

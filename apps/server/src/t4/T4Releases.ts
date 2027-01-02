@@ -16,6 +16,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as T4Ledger from "./T4Ledger.ts";
 import * as T4Store from "./T4Store.ts";
 import { userMessageText } from "./T4ThreadContext.ts";
+import { stateSinceOf } from "./rmBrief.ts";
 import { ago, hasBlockingRuntimeRequest, isRetired, isSnoozed, shortId } from "./T4Threads.ts";
 import { waitAtMost } from "./waitAtMost.ts";
 
@@ -60,106 +61,6 @@ export const releasePrForOwner = (
   if (ownedInFallback !== undefined) return ownedInFallback;
   return bodyPrs[0] ?? fallbackPrs[0];
 };
-
-const LISTED = 8;
-
-export const dueAt = (d: NonNullable<Row["dependency"]>) =>
-  Math.max(
-    Date.parse(d.resolvedAt ?? d.since),
-    "notBefore" in d.blockedBy && d.blockedBy.notBefore ? Date.parse(d.blockedBy.notBefore) : 0,
-  );
-
-export const describeHold = (row: Row) => {
-  const d = row.dependency;
-  if (!d) return "";
-  const b = d.blockedBy;
-  const blocker =
-    "pr" in b ? `${b.project === row.projectId ? "" : b.project + " "}#${b.pr}` : b.event;
-  return `${blocker} ${d.outcome ?? "pending"} → ${d.nextAction}`;
-};
-
-const priority = (row: Row, now: number) => {
-  if (row.dependency) return dueAt(row.dependency) > now ? 4 : row.dependency.outcome ? 0 : 2;
-  if (row.state === "held") return row.userPause ? 5 : 2;
-  return row.state === "failed" || row.state === "queued" ? 1 : 3;
-};
-
-/** When the row reached its current state. */
-const stateSinceOf = (row: Row): string => {
-  switch (row.state) {
-    case "queued":
-      return row.queuedAt;
-    case "merged":
-      return row.mergedAt ?? row.updatedAt;
-    case "staging":
-      return row.stagedAt ?? row.updatedAt;
-    case "shipped":
-      return row.shippedAt ?? row.updatedAt;
-    default:
-      return row.updatedAt;
-  }
-};
-
-/**
- * The one-paragraph header a release manager gets with every handoff and run-watch wake: what is
- * open in its queue and how many threads it owes an answer, so it starts a turn without reading
- * either.
- */
-const releaseManagerBrief = (
-  rows: ReadonlyArray<Row>,
-  owed: ReadonlyArray<{ readonly fromTitle: string }>,
-  nowMs: number,
-): string => {
-  const open = rows
-    .filter((row) => row.state !== "shipped")
-    .toSorted(
-      (a, b) => priority(a, nowMs) - priority(b, nowMs) || b.updatedAt.localeCompare(a.updatedAt),
-    );
-  const listed = open
-    .slice(0, LISTED)
-    .map(
-      (row) =>
-        `#${row.pr} ${row.state} ${ago(Date.parse(stateSinceOf(row)), nowMs)}${row.dependency ? ` (${describeHold(row).slice(0, 160)})` : row.note ? ` (${row.note.slice(0, 60)})` : ""}`,
-    );
-  const more = open.length > LISTED ? `, +${open.length - LISTED} more` : "";
-  const queue =
-    open.length === 0
-      ? "Your queue is empty."
-      : `Your queue: ${open.length} open - ${listed.join(", ")}${more}.`;
-  const owes =
-    owed.length === 0
-      ? "You owe no thread an answer."
-      : `You owe ${owed.length} thread${owed.length === 1 ? "" : "s"} an answer: ${owed
-          .slice(0, LISTED)
-          .map((entry) => `"${entry.fromTitle.slice(0, 50)}"`)
-          .join(", ")}${owed.length > LISTED ? ", …" : ""}.`;
-  return `(t4: ${queue} ${owes} This is current - read \`release_queue\` or \`t3_owed\` only for detail. Gate: green PR checks + user holds/named deps only; never review diffs, audit Shows, or demand skipped CI jobs.)\n\n`;
-};
-
-/** The release manager's brief, read fresh. Empty when the store can't be read. */
-export const releaseManagerBriefFor = Effect.fn("t4.releaseManagerBriefFor")(function* (
-  rm: { readonly id: string; readonly projectId: string },
-  world: T4Ledger.T4World,
-  /** The thread whose request this brief rides on, counted even before it is recorded. */
-  asking?: { readonly id: string; readonly title: string },
-) {
-  const store = yield* T4Store.T4Store;
-  const now = yield* Clock.currentTimeMillis;
-  const rows = yield* store
-    .releaseQueue({ projectId: rm.projectId })
-    .pipe(Effect.orElseSucceed(() => null));
-  if (rows === null) return "";
-  const owed: Array<{ readonly fromTitle: string }> = world.live.filter(
-    (entry) => entry.toThreadId === rm.id,
-  );
-  if (
-    asking !== undefined &&
-    !world.live.some((entry) => entry.toThreadId === rm.id && entry.fromThreadId === asking.id)
-  ) {
-    owed.push({ fromTitle: asking.title });
-  }
-  return releaseManagerBrief(rows, owed, now);
-});
 
 export const dependencyFields = (row: Row) => {
   const d = row.dependency;
