@@ -15840,6 +15840,74 @@ if (id === "i-camel") {
     Effect.sync(() => f.cleanup()),
   );
 
+  it.effect("ends only the empty boxes that a cut setup left to the thread itself", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(BASE_TIME_MS);
+      const f = yield* makeFixtureScoped;
+      const now = DateTime.formatIso(DateTime.makeUnsafe(BASE_TIME_MS));
+      let refused: string | null = null;
+      const layer = buildManagerLayer(f, {
+        awsDriver: {
+          ...f.awsDriver,
+          terminate: async (input) => {
+            if (input.boxId === refused) throw new Error("UnauthorizedOperation");
+            await f.awsDriver.terminate(input);
+          },
+        },
+      });
+      yield* Effect.gen(function* () {
+        const store = yield* T4SessionBoxStore.T4SessionBoxStore;
+        const mgr = yield* T4SessionBoxManager.T4SessionBoxManager;
+        const row = (boxId: string, overrides: Partial<T4SessionBoxStore.T4SessionBoxRow> = {}) =>
+          store.upsertBox(
+            makeBoxRow({
+              boxId,
+              threadId: "t-cut",
+              worktreePath: `/t3/worktrees/${boxId}`,
+              state: "provisioning",
+              instanceId: `i-${boxId}`,
+              lastActiveAt: now,
+              createdAt: now,
+              updatedAt: now,
+              ...overrides,
+            }),
+          );
+        const ended = () =>
+          f.awsCalls.flatMap((call) => (call.op === "terminate" ? [call.boxId] : [])).toSorted();
+        yield* row("box-empty");
+        yield* row("box-failed", { state: "error" });
+        yield* row("box-no-machine", { instanceId: null });
+        yield* row("box-copy", { state: "hibernated", snapshotPath: "/tmp/copy.tar.zst" });
+        yield* row("box-shared", { attachedThreadsJson: JSON.stringify(["t-helper"]) });
+        yield* row("box-other", { threadId: "t-other" });
+
+        yield* mgr.endEmptyBoxes("t-cut");
+
+        expect(ended()).toEqual(["box-empty", "box-failed"]);
+        const states = Object.fromEntries(
+          (yield* mgr.listBoxes({ includeTerminated: true })).map((box) => [box.boxId, box.state]),
+        );
+        expect(states).toEqual({
+          "box-empty": "terminated",
+          "box-failed": "terminated",
+          "box-no-machine": "terminated",
+          "box-copy": "hibernated",
+          "box-shared": "provisioning",
+          "box-other": "provisioning",
+        });
+
+        yield* row("box-refused");
+        refused = "box-refused";
+        const error = yield* mgr.endEmptyBoxes("t-cut").pipe(Effect.flip);
+        // The sweep for failed setups knows it by this text and tries again.
+        expect(error.message).toBe("Session box terminate failed (box-refused): terminate_failed");
+        refused = null;
+        yield* mgr.endEmptyBoxes("t-cut");
+        expect((yield* mgr.getBoxById("box-refused"))?.state).toBe("terminated");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect(
     "removes a saved copy after 30 days, but not that of a box opened again during the pass (AI-956)",
     () =>

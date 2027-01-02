@@ -6,9 +6,11 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   GitCommandError,
+  MessageId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   TrimmedNonEmptyString,
   VcsProcessSpawnError,
 } from "@t3tools/contracts";
@@ -48,8 +50,10 @@ import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as McpSessionRegistryTestkit from "./mcp/McpSessionRegistry.testkit.ts";
+import { CodexProviderCapabilities } from "./orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
+import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
@@ -196,6 +200,8 @@ const layerStartupDependencies = (options: {
     base: ProjectService.ProjectService["Service"],
   ) => Effect.Effect<ProjectService.ProjectService["Service"]>;
   readonly launchThread?: ThreadLaunch.ThreadLaunchService["Service"]["launch"];
+  readonly adapters?: Parameters<typeof ProviderAdapterRegistry.layerFromAdapters>[0];
+  readonly prepareRun?: ThreadLaunch.ThreadLaunchService["Service"]["prepareRun"];
   readonly launcherClient?: ServiceLauncherClient.ServiceLauncherClient["Service"];
 }) => {
   const layerDatabase = Sqlite.layerMemory;
@@ -269,7 +275,7 @@ const layerStartupDependencies = (options: {
     Layer.provideMerge(
       Layer.mergeAll(
         ProjectionStore.layer,
-        ProviderAdapterRegistry.layerFromAdapters([]),
+        ProviderAdapterRegistry.layerFromAdapters(options.adapters ?? []),
         ProviderContinuationRequests.layer,
         McpProviderSessions.layer,
         McpSessionRegistryTestkit.layer,
@@ -416,7 +422,7 @@ const layerStartupDependencies = (options: {
               instanceId: ProviderInstanceId.make("codex"),
             }),
           ),
-        prepareRun: () => Effect.void,
+        prepareRun: options.prepareRun ?? (() => Effect.void),
       }),
     ),
     Layer.succeed(
@@ -629,6 +635,80 @@ it.effect("parks automatic pull until activation without delaying command readin
       Effect.provideService(ServerActivation, Deferred.await(activation)),
     );
     assert.isTrue(yield* Deferred.isDone(statusInterrupted));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("sets up every workspace that a restart cut, once activated, also after one fails", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-cut-setups-" });
+    const activation = yield* Deferred.make<void>();
+    const threadIds = ["cut-setup-1", "cut-setup-2"].map((id) => ThreadId.make(id));
+    const prepared: Array<{ readonly threadId: ThreadId; readonly activated: boolean }> = [];
+    const instanceId = ProviderInstanceId.make("codex");
+    const dependencies = layerStartupDependencies({
+      cwd,
+      adapters: [
+        {
+          instanceId,
+          driver: ProviderDriverKind.make("codex"),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: () => Effect.die("no session starts during a setup"),
+        },
+      ],
+      prepareRun: ({ threadId }) =>
+        Effect.gen(function* () {
+          prepared.push({ threadId, activated: yield* Deferred.isDone(activation) });
+          if (threadId === threadIds[0]) return yield* Effect.die("setup failed");
+        }),
+    });
+    const layerCutSetups = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        for (const threadId of threadIds) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(threadId),
+            threadId,
+            projectId: ProjectId.make("cut-setups"),
+            title: "New session",
+            createdBy: "user",
+            creationSource: "web",
+            modelSelection: { instanceId, model: "gpt-5.5" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            initialMessage: {
+              messageId: MessageId.make(threadId),
+              text: "Start",
+              attachments: [],
+              workspaceStrategy: { type: "worktree", baseRef: "main" },
+            },
+          });
+        }
+      }),
+    ).pipe(Layer.provideMerge(dependencies));
+
+    yield* Effect.gen(function* () {
+      const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+      const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
+      yield* startup.markHttpListening;
+      yield* startup.awaitCommandReady;
+      yield* lifecycleEvents.awaitReady;
+    }).pipe(
+      Effect.provide(
+        ServerRuntimeStartup.layerWithOptions({
+          activate: Deferred.succeed(activation, undefined).pipe(Effect.asVoid),
+        }).pipe(Layer.provideMerge(layerCutSetups)),
+      ),
+      Effect.provideService(ServerActivation, Effect.never),
+    );
+    assert.sameDeepMembers(
+      prepared,
+      threadIds.map((threadId) => ({ threadId, activated: true })),
+    );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

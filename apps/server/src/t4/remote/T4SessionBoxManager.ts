@@ -23,6 +23,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -3966,6 +3967,11 @@ export class T4SessionBoxManager extends Context.Service<
       boxId: string,
       options?: { readonly retireCommand?: string | null; readonly force?: boolean },
     ) => Effect.Effect<{ readonly ok: boolean; readonly reason?: string }, T4SessionBoxError>;
+    /**
+     * Ends the boxes that a cut or failed setup left to a thread without a worktree (AI-959). One with
+     * a saved copy or with another thread on it stays. Fails when a box could not be ended.
+     */
+    readonly endEmptyBoxes: (threadId: string) => Effect.Effect<void, T4SessionBoxError>;
     /**
      * Makes an ended box hibernated again, so that the next start makes a machine from its saved copy
      * (AI-956). Null when that copy cannot be used. Starts nothing itself.
@@ -8051,6 +8057,46 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
         );
       }),
     );
+
+  /** True when the box was the thread's own, still empty, and is ended now. */
+  const endEmptyBox = Effect.fn("T4SessionBoxManager.endEmptyBox")(function* (
+    box: T4SessionBoxRow,
+    threadId: string,
+  ) {
+    if (
+      box.state === "terminated" ||
+      box.threadId !== threadId ||
+      box.snapshotPath !== null ||
+      getAttachedThreadsForBox(box).size > 0
+    ) {
+      return false;
+    }
+    const ended = yield* terminateBox(box.boxId, { force: true });
+    if (ended.ok) return true;
+    return yield* new T4SessionBoxError({
+      operation: "terminate",
+      boxId: box.boxId,
+      threadId,
+      reason: ended.reason ?? "terminate_failed",
+    });
+  });
+
+  const endEmptyBoxes: T4SessionBoxManager["Service"]["endEmptyBoxes"] = Effect.fn(
+    "T4SessionBoxManager.endEmptyBoxes",
+  )(function* (threadId) {
+    const boxes = yield* store.listByThreadId(threadId).pipe(
+      Effect.mapError(
+        (cause) =>
+          new T4SessionBoxError({
+            operation: "terminate",
+            threadId,
+            reason: "could not read the thread's boxes",
+            cause,
+          }),
+      ),
+    );
+    yield* Effect.forEach(boxes, (box) => endEmptyBox(box, threadId), { discard: true });
+  });
 
   const reopenBox: T4SessionBoxManager["Service"]["reopenBox"] = Effect.fn(
     "T4SessionBoxManager.reopenBox",
@@ -13713,34 +13759,20 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
                 lastAttemptAt: nowIsoStr,
               });
 
-              const latestBox = (yield* getBoxById(box.boxId)) ?? box;
-              const attachedThreads = getAttachedThreadsForBox(latestBox);
-              let terminatedEmptyBox = false;
-              if (
-                latestBox.state !== "terminated" &&
-                latestBox.threadId === threadId &&
-                latestBox.snapshotPath === null &&
-                attachedThreads.size === 0
-              ) {
-                const termOutcome = yield* terminateBox(latestBox.boxId, { force: true }).pipe(
-                  Effect.map((res) =>
-                    res.ok
-                      ? { ok: true as const }
-                      : { ok: false as const, reason: res.reason ?? "terminate_failed" },
-                  ),
-                  Effect.catch((err) => Effect.succeed({ ok: false as const, reason: err.reason })),
+              const ended = yield* endEmptyBox(
+                (yield* getBoxById(box.boxId)) ?? box,
+                threadId,
+              ).pipe(Effect.result);
+              if (Result.isFailure(ended)) {
+                releaseSetupInfraRecoveryClaim(threadId, setupRunKey, nowIsoStr);
+                yield* Effect.logWarning(
+                  "t4 session box setup-failed auto-recovery could not terminate empty box; skipping preparation retry",
+                  { boxId: box.boxId, threadId, reason: ended.failure.reason },
                 );
-                if (!termOutcome.ok) {
-                  releaseSetupInfraRecoveryClaim(threadId, setupRunKey, nowIsoStr);
-                  yield* Effect.logWarning(
-                    "t4 session box setup-failed auto-recovery could not terminate empty box; skipping preparation retry",
-                    { boxId: latestBox.boxId, threadId, reason: termOutcome.reason },
-                  );
-                  failed.push({ threadId, reason: termOutcome.reason });
-                  return;
-                }
-                terminatedEmptyBox = true;
+                failed.push({ threadId, reason: ended.failure.reason });
+                return;
               }
+              const terminatedEmptyBox = ended.success;
 
               const freshShell = yield* sweepOptions
                 .getThreadShell(threadId)
@@ -15435,6 +15467,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     stopBox,
     hibernateBox,
     terminateBox,
+    endEmptyBoxes,
     reopenBox,
     reap,
     sweepSpotReclaimResumes,
