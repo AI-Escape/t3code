@@ -221,11 +221,14 @@ export const layer = Layer.effectDiscard(
           30_000,
           sessionBoxesOpt.value
             .syncPreviewPorts()
-            .pipe(
-              Effect.ignoreCause({ log: true }),
-              Effect.andThen(sessionBoxesOpt.value.checkTroubledBoxes()),
-              Effect.ignoreCause({ log: true }),
-            ),
+            .pipe(Effect.asVoid, Effect.ignoreCause({ log: true })),
+        ),
+      );
+      yield* scheduler.register(
+        "t4-session-box-silent",
+        yield* throttled(
+          30_000,
+          sessionBoxesOpt.value.checkTroubledBoxes().pipe(Effect.ignoreCause({ log: true })),
         ),
       );
       yield* scheduler.register(

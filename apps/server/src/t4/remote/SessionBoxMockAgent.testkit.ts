@@ -179,6 +179,8 @@ export interface MockAgentState {
   failHealth: boolean;
   /** AI-960: an agent that hangs. Its port takes connections, and no request gets an answer. */
   hangs: boolean;
+  /** AI-960: the agent on a busy machine. Every request waits this long for its answer. */
+  answersAfterMs: number;
   snapshotTooLarge: boolean;
   /** AI-835: a box that cannot send its ~/private files in 10 seconds refuses the export. */
   refuseSnapshotForPrivate: boolean;
@@ -421,6 +423,7 @@ export async function startMockSessionAgent(
     healthCalls: 0,
     failHealth: false,
     hangs: false,
+    answersAfterMs: 0,
     snapshotTooLarge: false,
     refuseSnapshotForPrivate: false,
     snapshotPayloadText: "mock-tar-zst-snapshot-contents",
@@ -494,6 +497,7 @@ export async function startMockSessionAgent(
     };
 
     if (state.hangs) return;
+    if (state.answersAfterMs > 0) await NodeTimersPromises.setTimeout(state.answersAfterMs);
     if (!checkAuth(req.headers.authorization)) {
       sendJson(401, { error: "unauthorized" });
       return;

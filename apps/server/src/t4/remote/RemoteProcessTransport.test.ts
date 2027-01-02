@@ -613,7 +613,7 @@ describe("t4 Session Box Auth & RemoteProcessTransport", () => {
       agentHealth(
         {
           boxId: "box-held",
-          client: "usa-rs",
+          client: "acme",
           privateIp: null,
           directEndpoint: `http://127.0.0.1:${port}`,
           relayProxyUrl: null,

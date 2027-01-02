@@ -722,6 +722,8 @@ const MAX_LOGGED_INFRA_CAP_RUN_IDS = 512;
 const SILENT_RESTART_MS = 5 * 60_000;
 const SILENT_RESTART_TRIES = 5;
 const SILENT_RESTART_AGAIN_MS = 60 * 60_000;
+/** The agent on a busy machine can need longer than a usual look waits, so the last one waits longer. */
+const LAST_ASK_TIMES_LONGER = 8;
 /** How long an answer from another box shows that the link to the boxes works. */
 const LINK_PROOF_MS = 60_000;
 const DEVBOX_JOB_ACTIONS: ReadonlySet<string> = new Set<DevboxJobAction>([
@@ -4120,6 +4122,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
   const runningHealthRecheckMs =
     options.runningHealthRecheckMs ?? DEFAULT_RUNNING_HEALTH_RECHECK_MS;
   const fastHealthTimeoutMs = options.answerTimeoutMs ?? FAST_PATH_HEALTH_TIMEOUT_MS;
+  const lastAskTimeoutMs = LAST_ASK_TIMES_LONGER * fastHealthTimeoutMs;
   const slotWaitTimeoutMs = options.slotWaitTimeoutMs ?? 60_000;
   const slotPollIntervalMs = options.slotPollIntervalMs ?? 500;
   const maxArtifactsBundleBytes = options.maxArtifactsBundleBytes ?? MAX_BUNDLE_BYTES;
@@ -5501,8 +5504,16 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       return false;
     }
 
+    const target = buildTarget({ ...fresh, privateIp: described.privateIp ?? fresh.privateIp });
+    if (target === null) return false;
+    yield* Effect.promise(() => askHealth(target, lastAskTimeoutMs).catch(() => null)).pipe(
+      Effect.interruptible,
+    );
+    if ((boxesToCheck.get(boxId) ?? notSilent).sinceMs === null) return false;
+
     // Also after a failed command: AWS may have taken it, so the box gets its time to come back.
     boxesToCheck.set(boxId, notSilent);
+    const atIso = yield* nowIso;
     const restarted = yield* Effect.tryPromise({
       try: () => restartMachine({ boxId, instanceId }),
       catch: (cause) =>
@@ -5528,7 +5539,6 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
     verifiedBootstrapByBox.delete(boxId);
     heldWithoutAnswerAtMs.delete(boxId);
-    const atIso = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
     yield* withBoxMetaLock(
       boxId,
       Effect.gen(function* () {

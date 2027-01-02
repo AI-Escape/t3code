@@ -601,6 +601,8 @@ on the same disk, at most once an hour, and then sets it up like any box that re
   still, every box is silent at once, and a restart ends the commands of all of them. So another box
   must have answered within the minute, or this is the only silent box and its own port still takes
   connections. Two hanging boxes therefore wait until a third one answers.
+- **The last look before a restart waits much longer than the others.** The agent on a busy machine can
+  be slow for minutes, and a restart would end the work that makes it slow.
 - **A box is looked at until it is set up, not until it answers.** After a restart the agent answers
   `/health` and refuses everything else, a save before an idle stop too, and an idle session asks for
   nothing that would set it up.

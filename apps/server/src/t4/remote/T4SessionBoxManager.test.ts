@@ -16548,7 +16548,7 @@ if (id === "i-camel") {
           Effect.promise(() =>
             startMockSessionAgent({
               boxId,
-              client: "usa-rs",
+              client: f.baseConfig.client,
               publicKey: f.pair.publicKey,
               fsRoot: NodePath.join(f.tmp, boxId),
               initialBootstrapped: true,
@@ -16658,41 +16658,49 @@ if (id === "i-camel") {
       }),
     );
 
-    it.effect("restarts no machine when every box is silent, or when one answers in between", () =>
-      Effect.gen(function* () {
-        const { mgr, store, agentOf, machineCalls } = yield* runBoxes(["box-hangs", "box-well"]);
-        const both = ["box-hangs", "box-well"];
-        for (const boxId of both) agentOf(boxId).state.hangs = true;
-        yield* Effect.forEach(both, (boxId) => mgr.ensureBoxReady(boxId).pipe(Effect.ignore));
-        yield* looks(mgr, 11);
-        expect(machineCalls()).toEqual([]);
+    it.effect(
+      "restarts no machine when every box is silent, or when one answers in between or late",
+      () =>
+        Effect.gen(function* () {
+          const { mgr, store, agentOf, machineCalls } = yield* runBoxes(["box-hangs", "box-well"]);
+          const both = ["box-hangs", "box-well"];
+          for (const boxId of both) agentOf(boxId).state.hangs = true;
+          yield* Effect.forEach(both, (boxId) => mgr.ensureBoxReady(boxId).pipe(Effect.ignore));
+          yield* looks(mgr, 11);
+          expect(machineCalls()).toEqual([]);
 
-        for (const boxId of both) agentOf(boxId).state.hangs = false;
-        for (const answered of [
-          mgr.ensureBoxReady("box-hangs"),
-          mgr.pollCredentialChangesAndBroadcast(),
-        ]) {
-          yield* answered;
-          agentOf("box-hangs").state.hangs = true;
-          yield* TestClock.adjust("16 seconds");
+          for (const boxId of both) agentOf(boxId).state.hangs = false;
+          for (const answered of [
+            mgr.ensureBoxReady("box-hangs"),
+            mgr.pollCredentialChangesAndBroadcast(),
+          ]) {
+            yield* answered;
+            agentOf("box-hangs").state.hangs = true;
+            yield* TestClock.adjust("16 seconds");
+            yield* mgr.ensureBoxReady("box-hangs").pipe(Effect.ignore);
+            yield* looks(mgr, 8);
+            agentOf("box-hangs").state.hangs = false;
+          }
+          expect(machineCalls()).toEqual([]);
+
+          // Its machine is busy, so the agent needs longer than a look waits.
+          agentOf("box-hangs").state.answersAfterMs = 400;
+          yield* looks(mgr, 12);
+          expect(machineCalls()).toEqual([]);
+          agentOf("box-hangs").state.answersAfterMs = 0;
+
+          // The relay is down: nothing takes the connection, of this box or any other.
+          for (const boxId of both) {
+            yield* store.updateBox(boxId, {
+              directEndpoint: "http://127.0.0.1:1",
+              updatedAt: DateTime.formatIso(yield* DateTime.now),
+            });
+          }
+          yield* TestClock.adjust("2 minutes");
           yield* mgr.ensureBoxReady("box-hangs").pipe(Effect.ignore);
-          yield* looks(mgr, 8);
-          agentOf("box-hangs").state.hangs = false;
-        }
-        expect(machineCalls()).toEqual([]);
-
-        // The relay is down: nothing takes the connection, of this box or any other.
-        for (const boxId of both) {
-          yield* store.updateBox(boxId, {
-            directEndpoint: "http://127.0.0.1:1",
-            updatedAt: DateTime.formatIso(yield* DateTime.now),
-          });
-        }
-        yield* TestClock.adjust("2 minutes");
-        yield* mgr.ensureBoxReady("box-hangs").pipe(Effect.ignore);
-        yield* looks(mgr, 11);
-        expect(machineCalls()).toEqual([]);
-      }),
+          yield* looks(mgr, 11);
+          expect(machineCalls()).toEqual([]);
+        }),
     );
 
     it.effect("sets an idle box up again after its restart, so that it can save and stop", () =>
