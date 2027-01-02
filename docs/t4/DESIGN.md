@@ -189,7 +189,8 @@ between any two of them: a value read, changed and written back needs one
 transaction, or a lock that is not held while a message is delivered. No
 database of t4's is opened on the main thread, not even to read: a read can wait
 for the disk as long as a write. `t4-usage.sqlite` has a thread of its own
-(T4UsageStoreThread). Nor does t4 start a process from T3's own, on any thread:
+(T4UsageStoreThread), and so have the files that come from Session Boxes
+(below). Nor does t4 start a process from T3's own, on any thread:
 the kernel copies T3's memory map for it and holds up the main thread meanwhile,
 so code outside Effect starts them with `launchProcess.ts`. Session Boxes are
 read from memory, so only T4SessionBoxStore may write `t4_session_boxes`, and the
@@ -665,3 +666,26 @@ one after another. It makes 3 now.
   The box's own clone stays refused: T3 remembers what it read at the clone's path by path.
 - **A writer of text runs on this machine**, in a fixed folder of the server when the session's folder is
   on a box. It needs nothing from the folder: the prompt carries the changes and the repository's rules.
+
+## Files from a Session Box (AI-923)
+
+Boxes send every file they save: 66 of the 69 requests a second on usa-rs, a third of the main thread's
+work. They come in on a port of their own now, `T4_BOX_FILES_PORT` (3774; 0 turns it off), which a
+thread inside T3 listens on. It opens only where Session Boxes are set up, at the address T3 listens
+on, and not on a T3 that is private to its own network, because only T3's own port turns away
+connections from outside.
+
+- **That thread is the only code that writes what a box sent.** The routes on T3's own port stay for
+  older boxes and hand it their bytes, so both answer alike. What it loads may not reach the session
+  manager or the contracts: that is 48 MB and half a second at each start.
+- **The order per file and the limit of two copies hold for the whole process.** The main thread copies
+  the same files when it pulls. Both stand in line with Node's locks (`sessionBoxFileWrites.ts`), which
+  all threads of a process share. Node 26 frees the locks of a thread that died but wakes nobody for
+  them until the next request, hence `moveLinesOn`, and `locks.query` names only the caller's own.
+- **What the main thread knows about a box reaches the thread first.** Whether an old private file is a
+  copy or a change depends on how the box started, so `boxStarts` and `placing` are awaited before the
+  box can send. `SessionBoxFilesThread` keeps it all, because a thread that starts again has to know too.
+- **No answer means "send it again".** When T3 stops or the thread dies, the connection closes, or T3's
+  own port answers 500. A write that began is done first, and only then is it `ok`.
+- **The main thread decides about tokens**, and the thread remembers a good one for a minute, by its
+  hash. A box whose token is withdrawn can therefore send files for one more minute.

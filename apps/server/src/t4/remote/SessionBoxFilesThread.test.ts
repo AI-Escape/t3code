@@ -1,0 +1,235 @@
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- real files, a real port and threads.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import type * as NodeWorkerThreads from "node:worker_threads";
+
+import { describe, expect, it } from "vite-plus/test";
+
+import { SessionBoxFilesThread, type TokenRefusal } from "./SessionBoxFilesThread.ts";
+import type { BoxFileRoute, SessionBoxFilesOptions } from "./sessionBoxFiles.ts";
+import { fileSyncBody, untilInTurn, untilTurnComes } from "./sessionBoxFiles.testkit.ts";
+import { inFileTurn, replaceFile, withCopySlot } from "./sessionBoxFileWrites.ts";
+import { boxFile } from "./SessionBoxMockAgent.testkit.ts";
+
+const HOUR_MS = 3_600_000;
+const NOW_MS = Date.parse("2026-12-29T12:00:00.000Z");
+const signal = new AbortController().signal;
+
+/** A file thread with its port open, on a home folder of its own. */
+async function startThread(options: Omit<SessionBoxFilesOptions, "homeDir"> = {}) {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-box-files-thread-"));
+  const homeDir = NodePath.join(tmp, "home");
+  const logged: Array<string> = [];
+  const asked: Array<string> = [];
+  let refusal: TokenRefusal = null;
+  let onLog = (_message: string) => {};
+  const thread = new SessionBoxFilesThread({ ...options, homeDir }, (_level, message) => {
+    logged.push(message);
+    onLog(message);
+  });
+  let current: NodeWorkerThreads.Worker;
+  const keepCurrent = (worker: NodeWorkerThreads.Worker) => {
+    current = worker;
+  };
+  process.on("worker", keepCurrent);
+  const port = await thread.openPort({
+    host: "127.0.0.1",
+    port: 0,
+    checkToken: async (token) => {
+      asked.push(token);
+      return refusal;
+    },
+  });
+  const atHome = (path: string) => NodePath.join(homeDir, path);
+  return {
+    thread,
+    logged,
+    asked,
+    atHome,
+    readHome: (path: string) => NodeFS.readFileSync(atHome(path), "utf8"),
+    setRefusal: (next: TokenRefusal) => {
+      refusal = next;
+    },
+    /** As a request that came in on T3's own port. */
+    take: (route: BoxFileRoute, body: Buffer) => thread.take(route, new Uint8Array(body), signal),
+    post: async (route: BoxFileRoute, body: Buffer, token = "box") => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/t4/internal/${route}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: new Uint8Array(body),
+      });
+      return { status: response.status, body: await response.text() };
+    },
+    /** Resolves once the next thread has the port again. */
+    killThread: async () => {
+      const isBack = new Promise<void>((resolve) => {
+        onLog = (message) => message === PORT_OPEN && resolve();
+      });
+      await current.terminate();
+      return { isBack };
+    },
+    [Symbol.asyncDispose]: async () => {
+      await thread.close();
+      process.off("worker", keepCurrent);
+      NodeFS.rmSync(tmp, { recursive: true, force: true });
+    },
+  };
+}
+const PORT_OPEN = "t4 session box files come in on a port of their own";
+
+const artifact = (rel: string, text: string) =>
+  fileSyncBody("box-1", [boxFile("artifacts", rel, text)]);
+const answered = (...states: ReadonlyArray<string>) => ({
+  status: 200,
+  body: JSON.stringify({ ok: true, results: states.map((state) => ({ state })) }),
+});
+
+describe("the thread that takes files from Session Boxes (AI-923)", () => {
+  it("writes one file in the order it was asked for and two files at most, whichever thread writes", async () => {
+    await using box = await startThread();
+    const report = box.atHome("artifacts/AI-1/report.txt");
+    NodeFS.mkdirSync(NodePath.dirname(report), { recursive: true });
+    const events: Array<string> = [];
+
+    const pulled = Promise.withResolvers<void>();
+    const older = inFileTurn(report, async () => {
+      await pulled.promise;
+      await replaceFile(report, "pulled before", 0o644);
+      events.push("older");
+    });
+    const newer = box.post("file-sync", artifact("AI-1/report.txt", "newest")).then((answer) => {
+      events.push("newer");
+      return answer;
+    });
+    // The other slot is free, so another file does not wait for this one.
+    expect(await box.post("file-sync", artifact("AI-1/other.txt", "other"))).toEqual(
+      answered("ok"),
+    );
+    pulled.resolve();
+    await older;
+    expect(await newer).toEqual(answered("ok"));
+    expect(box.readHome("artifacts/AI-1/report.txt")).toBe("newest");
+
+    const copied = Promise.withResolvers<void>();
+    const copies = [1, 2].map(() => withCopySlot(() => copied.promise));
+    const third = box.take("file-sync", artifact("AI-1/third.txt", "third"));
+    await untilInTurn(box.atHome("artifacts/AI-1/third.txt"));
+    const after = inFileTurn(box.atHome("artifacts/AI-1/third.txt"), async () => {
+      events.push(`after ${box.readHome("artifacts/AI-1/third.txt")}`);
+    });
+    expect((await box.post("file-sync", Buffer.from("no list"))).status).toBe(400);
+    expect(NodeFS.existsSync(box.atHome("artifacts/AI-1/third.txt"))).toBe(false);
+    copied.resolve();
+    await Promise.all(copies);
+    expect(await third).toEqual(answered("ok"));
+    await after;
+    expect(events).toEqual(["older", "newer", "after third"]);
+  });
+
+  it("stops once the write that began is done; one still in line never begins and is never ok (AI-834)", async () => {
+    await using box = await startThread();
+    const waiting = box.atHome("artifacts/AI-1/waiting.txt");
+    NodeFS.mkdirSync(NodePath.dirname(waiting), { recursive: true });
+    const isOver = Promise.withResolvers<void>();
+    const held = inFileTurn(waiting, () => isOver.promise);
+    const inLine = Promise.allSettled([
+      box.take("file-sync", artifact("AI-1/waiting.txt", "never")),
+      box.post("file-sync", artifact("AI-1/waiting.txt", "never")),
+    ]);
+
+    const began = new Promise<void>((resolve) => {
+      const watcher = NodeFS.watch(NodePath.dirname(waiting), () => {
+        watcher.close();
+        resolve();
+      });
+    });
+    const large = "a line of a log\n".repeat((24 * 1024 * 1024) / 16);
+    const begun = box.take("file-sync", artifact("AI-1/large.log", large));
+    await began;
+    const closed = box.thread.close();
+
+    expect(await begun).toEqual(answered("ok"));
+    for (const { status } of await inLine) expect(status).toBe("rejected");
+    await closed;
+    isOver.resolve();
+    await held;
+    expect(NodeFS.readdirSync(NodePath.dirname(waiting))).toEqual(["large.log"]);
+    expect(box.readHome("artifacts/AI-1/large.log") === large).toBe(true);
+    await expect(box.take("file-sync", artifact("AI-1/late.txt", "late"))).rejects.toThrow();
+  });
+
+  it("starts again after it died: no false ok, the lines move on, the same port, the same box", async () => {
+    await using box = await startThread();
+    const onDisk = (name: string) => box.atHome(`private/AI-1/${name}`);
+    NodeFS.mkdirSync(box.atHome("private/AI-1"), { recursive: true });
+    for (const name of ["plan.md", "own.md", "placed.md"]) {
+      NodeFS.writeFileSync(onDisk(name), "newer on mserv");
+      NodeFS.utimesSync(onDisk(name), NOW_MS / 1000, NOW_MS / 1000);
+    }
+    const old = (name: string) =>
+      boxFile("private", `AI-1/${name}`, "older", { mtimeMs: NOW_MS - HOUR_MS });
+    await box.thread.boxStarts("box-old-disk", "its own");
+    await box.thread.boxStarts("box-new-disk", "new");
+    await box.thread.placing("box-new-disk", ["AI-1/placed.md"], "before");
+
+    const copied = Promise.withResolvers<void>();
+    const copies = [1, 2].map(() => withCopySlot(() => copied.promise));
+    const report = box.atHome("artifacts/AI-1/report.txt");
+    const cutOff = Promise.allSettled([
+      box.take("file-sync", artifact("AI-1/report.txt", "lost")),
+      box.post("file-sync", artifact("AI-1/report.txt", "lost")),
+    ]);
+    await untilInTurn(report);
+    const turnCame = untilTurnComes(report);
+    const { isBack } = await box.killThread();
+    for (const { status } of await cutOff) expect(status).toBe("rejected");
+    await turnCame;
+    copied.resolve();
+    await Promise.all(copies);
+    expect(NodeFS.existsSync(report)).toBe(false);
+
+    await isBack;
+    expect(box.logged).toEqual([
+      PORT_OPEN,
+      "t4 session box file thread stopped; T3 starts it again",
+      PORT_OPEN,
+    ]);
+    expect(await box.post("file-sync", artifact("AI-1/report.txt", "sent again"))).toEqual(
+      answered("ok"),
+    );
+    expect(await box.post("file-sync", fileSyncBody("box-old-disk", [old("plan.md")]))).toEqual(
+      answered("kept"),
+    );
+    expect(
+      await box.post("file-sync", fileSyncBody("box-new-disk", [old("placed.md"), old("own.md")])),
+    ).toEqual(answered("kept", "ok"));
+    expect(
+      ["plan.md", "placed.md", "own.md"].map((name) => box.readHome(`private/AI-1/${name}`)),
+    ).toEqual(["newer on mserv", "newer on mserv", "older"]);
+  });
+
+  it("asks about a good token once while it is remembered, and about a bad one every time", async () => {
+    await using box = await startThread();
+    const body = artifact("AI-1/a.txt", "a");
+    const statuses = async (token: string) => {
+      const both = await Promise.all([1, 2].map(() => box.post("file-sync", body, token)));
+      return [...both, await box.post("file-sync", body, token)].map(({ status }) => status);
+    };
+    expect(await statuses("good")).toEqual([200, 200, 200]);
+    expect(box.asked).toEqual(["good"]);
+    box.setRefusal({ status: 401, error: "unauthorized" });
+    for (let time = 0; time < 2; time += 1) {
+      expect(await box.post("file-sync", body, "bad")).toEqual({
+        status: 401,
+        body: '{"error":"unauthorized"}',
+      });
+    }
+    expect(box.asked).toEqual(["good", "bad", "bad"]);
+
+    await using forgetful = await startThread({ tokenGoodForMs: 0 });
+    expect((await forgetful.post("file-sync", body, "good")).status).toBe(200);
+    forgetful.setRefusal({ status: 403, error: "needs orchestration:operate" });
+    expect((await forgetful.post("file-sync", body, "good")).status).toBe(403);
+  });
+});

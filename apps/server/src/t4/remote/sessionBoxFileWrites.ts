@@ -6,55 +6,64 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeWorkerThreads from "node:worker_threads";
 import * as Effect from "effect/Effect";
 
 // Node has four threads for every file call in T3, and a slow disk holds each one for a second.
 export const COPY_WRITES_AT_ONCE = 2;
 
-let freeCopySlots = COPY_WRITES_AT_ONCE;
-const waitingForCopySlot: Array<() => void> = [];
+/**
+ * Lines that all of T3's threads stand in (AI-923): the thread that takes files from the boxes and
+ * the main thread, which copies them too, write the same files. First come, first served. A thread
+ * that dies leaves its places.
+ */
+const inLine = <T>(name: string, work: () => Promise<T>, signal?: AbortSignal): Promise<T> =>
+  NodeWorkerThreads.locks.request(
+    `t4-box-files:${name}`,
+    signal === undefined ? {} : { signal },
+    work,
+  );
 
-export async function withCopySlot<T>(work: () => Promise<T>): Promise<T> {
-  if (freeCopySlots > 0) freeCopySlots -= 1;
-  else await new Promise<void>((resolve) => waitingForCopySlot.push(resolve));
+/** Node 26 looks at the lines of a thread that died only when somebody asks for a place again. */
+export const moveLinesOn = (): Promise<void> => inLine("moved-on", async () => undefined);
+
+/** Resolves with the way to give the slot back. Only the first in line may ask. */
+const takeFreeCopySlot = () =>
+  new Promise<() => void>((resolve) => {
+    const taken = new AbortController();
+    for (let slot = 0; slot < COPY_WRITES_AT_ONCE; slot += 1) {
+      inLine(
+        `slot-${slot}`,
+        async () => {
+          if (taken.signal.aborted) return;
+          taken.abort();
+          await new Promise<void>((giveBack) => resolve(giveBack));
+        },
+        taken.signal,
+      ).catch(() => undefined);
+    }
+  });
+
+/** Runs `work` in one of the slots. `signal` ends the wait for one, not the work. */
+export async function withCopySlot<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const giveBack = await inLine("slots", takeFreeCopySlot, signal);
   try {
+    signal?.throwIfAborted();
     return await work();
   } finally {
-    const next = waitingForCopySlot.shift();
-    if (next === undefined) freeCopySlots += 1;
-    else next();
+    giveBack();
   }
 }
-
-const lastCopyTo = new Map<string, Promise<void>>();
 
 /**
  * Runs work on one copied file after all work asked for that file before it, so an older copy never
  * lands last. `work` must not ask for a turn itself. An aborted `signal` rejects instead of starting.
  */
-export function inFileTurn<T>(
+export const inFileTurn = <T>(
   filePath: string,
   work: () => Promise<T>,
   signal?: AbortSignal,
-): Promise<T> {
-  const before = lastCopyTo.get(filePath) ?? Promise.resolve();
-  const result = before.then(() =>
-    withCopySlot(async () => {
-      signal?.throwIfAborted();
-      return await work();
-    }),
-  );
-  const ended: Promise<void> = result
-    .then(
-      () => undefined,
-      () => undefined,
-    )
-    .then(() => {
-      if (lastCopyTo.get(filePath) === ended) lastCopyTo.delete(filePath);
-    });
-  lastCopyTo.set(filePath, ended);
-  return result;
-}
+): Promise<T> => inLine(`file:${filePath}`, () => withCopySlot(work, signal), signal);
 
 /**
  * A copy for a request: once begun it ends, also when the request is cut off. One still waiting for

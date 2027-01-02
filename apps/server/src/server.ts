@@ -1064,6 +1064,7 @@ const layerMakeRoutes = Layer.mergeAll(
       ),
     ),
   ),
+  T4Http.layerBoxFilesPort,
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),

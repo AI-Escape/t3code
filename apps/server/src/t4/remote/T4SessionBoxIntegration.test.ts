@@ -32,6 +32,7 @@ import {
   type VcsStatusLocalResult,
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -40,13 +41,17 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Layer from "effect/Layer";
+import * as NetAddress from "effect/net/NetAddress";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCryptoLayer from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
@@ -138,6 +143,8 @@ import {
 import { connectionBoxId } from "./sessionBoxConnection.ts";
 import * as T4SessionBoxManager from "./T4SessionBoxManager.ts";
 import * as T4SessionBoxStore from "./T4SessionBoxStore.ts";
+import type { BoxFile } from "./sessionBoxFileSync.ts";
+import { fileSyncBody } from "./sessionBoxFiles.testkit.ts";
 import { boxFile, startMockSessionAgent, withoutBytes } from "./SessionBoxMockAgent.testkit.ts";
 
 const BASE_TIME_MS = Date.parse("2026-12-29T12:00:00.000Z");
@@ -163,21 +170,118 @@ function restoreHookGuardEnv(prev: {
   else process.env.T4_HANDOFF_GUARD = prev.prevHandoff;
 }
 
-/** The body of `/api/t4/internal/file-sync`, as a box makes it. */
-const fileSyncBody = (
-  files: ReadonlyArray<Omit<T4SessionBoxManager.BoxFile, "area"> & { readonly area: string }>,
-  version = 1,
-) =>
-  Buffer.concat([
-    Buffer.from(
-      `${JSON.stringify({
-        v: version,
-        boxId: "box-912",
-        files: files.map((file) => ({ ...file, bytes: file.bytes !== null })),
-      })}\n`,
+const BOX_FILE_PORTS = ["T3's own port", "the port for files"] as const;
+
+/** T3's routes for the files of a box, with real sign-in, as they answer on one of the two ports. */
+const startBoxFileRoutes = Effect.fn("startBoxFileRoutes")(function* (
+  on: (typeof BOX_FILE_PORTS)[number],
+) {
+  const clock = yield* Clock.Clock;
+  const tmp = yield* Effect.acquireRelease(
+    Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-files-"))),
+    (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+  );
+  const homeDir = NodePath.join(tmp, "home");
+  const layerNode = Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer);
+  const managerLayer = T4SessionBoxManager.layerWithOptions({
+    config: () => loadSessionBoxConfig({ HOME: homeDir }),
+    homeDir,
+  }).pipe(
+    Layer.provide(
+      T4SessionBoxStore.layerWithOptions({ activeIndexPath: NodePath.join(tmp, "active") }),
     ),
-    ...files.flatMap(({ bytes }) => (bytes === null ? [] : [bytes])),
-  ]);
+    Layer.provide(T4Sql.layerMemory),
+  );
+  const layerConfig = ServerConfig.layerTest(tmp, { prefix: "t4-sb-files-auth-" }).pipe(
+    Layer.provide(layerNode),
+  );
+  const layerAuth = EnvironmentAuth.layer.pipe(
+    Layer.provide(ManagedPolicy.layerTest()),
+    Layer.provide(
+      ServerSecretStore.layer.pipe(Layer.provide(layerConfig), Layer.provide(layerNode)),
+    ),
+    Layer.provide(ServerEnvironment.layerIdentity),
+    Layer.provide(layerConfig),
+    Layer.provide(SqlitePersistence.layerMemory),
+    Layer.provide(layerNode),
+  );
+  const services = yield* Layer.build(
+    Layer.mergeAll(
+      managerLayer,
+      layerAuth,
+      layerNode,
+      Layer.succeed(Clock.Clock, clock),
+      // T3's other API routes take 1 MiB; these set their own limit.
+      Layer.succeed(HttpServerRequest.MaxBodySize, ByteSize.bytes(1024 * 1024)),
+    ),
+  );
+  const openOwnPort = Layer.build(
+    HttpRouter.serve(
+      T4Http.layer.pipe(
+        HttpRouter.provideRequest(
+          Layer.succeedContext(Context.makeUnsafe<any>(services.mapUnsafe)),
+        ),
+      ),
+      { disableListenLog: true, disableLogger: true },
+    ).pipe(Layer.provideMerge(NodeHttpServer.layerTest)),
+  ).pipe(
+    Effect.map((served) => {
+      const { address } = Context.get(served, HttpServer.HttpServer);
+      return NetAddress.isInetAddress(address) ? address.port : null;
+    }),
+  );
+  const port = yield* on === "T3's own port"
+    ? openOwnPort
+    : T4Http.openBoxFilesPort({ host: "127.0.0.1", port: 0 }).pipe(Effect.provide(services));
+  const url = `http://127.0.0.1:${port}`;
+  const auth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
+  const box = yield* auth.issueSession({ scopes: [AuthOrchestrationOperateScope] });
+  const reader = yield* auth.issueSession({ scopes: [AuthOrchestrationReadScope] });
+  const post = (
+    route: string,
+    sent: Buffer | ReadonlyArray<Buffer> | object,
+    opts: { readonly token?: string | null; readonly length?: number } = {},
+  ) =>
+    Effect.promise(
+      () =>
+        new Promise<{ readonly status: number; readonly body: any }>((resolve, reject) => {
+          const token = opts.token === undefined ? box.token : opts.token;
+          const inPieces = Array.isArray(sent);
+          const body = inPieces || Buffer.isBuffer(sent) ? sent : Buffer.from(JSON.stringify(sent));
+          const request = NodeHttp.request(
+            `${url}/api/t4/internal/${route}`,
+            {
+              method: "POST",
+              agent: false,
+              headers: {
+                ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+                ...(inPieces
+                  ? {}
+                  : { "content-length": opts.length ?? (body as Buffer).byteLength }),
+              },
+            },
+            (response) => {
+              const pieces: Array<Buffer> = [];
+              response.on("data", (piece: Buffer) => pieces.push(piece));
+              response.on("end", () => {
+                request.destroy();
+                resolve({
+                  status: response.statusCode!,
+                  body: JSON.parse(Buffer.concat(pieces).toString("utf8")),
+                });
+              });
+            },
+          );
+          request.on("error", reject);
+          for (const piece of inPieces ? (sent as ReadonlyArray<Buffer>) : [body as Buffer]) {
+            request.write(piece);
+          }
+          // A body that is shorter than it says has no end.
+          if (opts.length === undefined) request.end();
+        }),
+    );
+  return { homeDir, readerToken: reader.token, post };
+});
 
 describe("t4 Session Box cross-seam integrations", () => {
   it("parses Codex per-box providerSessionId cleanly for account and box routing", () => {
@@ -5577,63 +5681,130 @@ exit 0
       }),
   );
 
-  it.effect(
-    "takes several files of a box in one request and answers for each; a bad list writes nothing (AI-912)",
-    () =>
+  it.effect.each(BOX_FILE_PORTS)(
+    "artifact-sync and private-sync answer alike on %s: 200, 400, 401, 403, 413 and 500 (AI-802, AI-807, AI-923)",
+    (on) =>
       Effect.gen(function* () {
-        const clock = yield* Clock.Clock;
-        const tmp = yield* Effect.acquireRelease(
-          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t4-sb-files-"))),
-          (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        const { homeDir, readerToken, post } = yield* startBoxFileRoutes(on);
+        const shaOf = (bytes: Buffer) =>
+          NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+        const sent = (relPath: string, bytes = Buffer.from("test"), more: object = {}) => ({
+          boxId: "box-1",
+          relPath,
+          sha256: shaOf(bytes),
+          contentB64: bytes.toString("base64"),
+          ...more,
+        });
+        const good = sent("AI-807/tokens.json", undefined, { mode: 0o755, mtimeMs: BASE_TIME_MS });
+
+        for (const [token, status, error] of [
+          [null, 401, "unauthorized"],
+          ["wrong", 401, "unauthorized"],
+          [readerToken, 403, "needs orchestration:operate"],
+        ] as const) {
+          for (const route of ["artifact-sync", "private-sync", "file-sync"]) {
+            expect(yield* post(route, good, { token })).toEqual({ status, body: { error } });
+            // Refused before the rest of its body comes, so nobody fills T3's memory without a token.
+            const begun = yield* post(route, Buffer.from("{"), { token, length: 48 * 1024 * 1024 });
+            expect(begun).toEqual({ status, body: { error } });
+          }
+        }
+        const tooLong = 48 * 1024 * 1024 + 1;
+        for (const route of ["artifact-sync", "private-sync", "file-sync"]) {
+          const tooLarge = { status: 413, body: { error: `${route} payload too large` } };
+          expect(yield* post(route, Buffer.from("{"), { length: tooLong })).toEqual(tooLarge);
+          expect(yield* post(route, [Buffer.alloc(tooLong - 1), Buffer.alloc(1)])).toEqual(
+            tooLarge,
+          );
+          for (const bad of [Buffer.from("no list"), Buffer.alloc(0), { boxId: "", relPath: "" }]) {
+            expect(yield* post(route, bad)).toEqual({
+              status: 400,
+              body: { error: `invalid ${route} payload` },
+            });
+          }
+        }
+        expect((yield* post("private-sync", { ...good, mode: -1 })).status).toBe(400);
+        expect(NodeFS.existsSync(NodePath.join(homeDir, "artifacts"))).toBe(false);
+        expect(NodeFS.existsSync(NodePath.join(homeDir, "private"))).toBe(false);
+
+        const artifact = NodePath.join(homeDir, "artifacts/AI-802/out.txt");
+        // In pieces, without its length first.
+        const inPieces = [Buffer.from(JSON.stringify(sent("AI-802/out.txt")))];
+        expect(yield* post("artifact-sync", inPieces)).toEqual({
+          status: 200,
+          body: { ok: true, path: artifact, size: 4 },
+        });
+        expect(NodeFS.readFileSync(artifact, "utf8")).toBe("test");
+        const tokens = NodePath.join(homeDir, "private/AI-807/tokens.json");
+        expect(yield* post("private-sync", good)).toEqual({
+          status: 200,
+          body: { ok: true, path: tokens, size: 4 },
+        });
+        expect(NodeFS.statSync(tokens).mode & 0o777).toBe(0o700);
+        expect(NodeFS.statSync(tokens).mtimeMs).toBe(BASE_TIME_MS);
+        const large = Buffer.alloc(2 * 1024 * 1024, 0x61);
+        expect((yield* post("private-sync", sent("AI-807/large.bin", large))).body.size).toBe(
+          large.byteLength,
         );
-        const homeDir = NodePath.join(tmp, "home");
-        const layerNode = Layer.mergeAll(NodeServices.layer, NodeCryptoLayer.layer);
-        const managerLayer = T4SessionBoxManager.layerWithOptions({
-          config: () => loadSessionBoxConfig({ HOME: homeDir }),
-          homeDir,
-        }).pipe(
-          Layer.provide(
-            T4SessionBoxStore.layerWithOptions({ activeIndexPath: NodePath.join(tmp, "active") }),
-          ),
-          Layer.provide(T4Sql.layerMemory),
-        );
-        const layerConfig = ServerConfig.layerTest(tmp, { prefix: "t4-sb-files-auth-" }).pipe(
-          Layer.provide(layerNode),
-        );
-        const layerAuth = EnvironmentAuth.layer.pipe(
-          Layer.provide(ManagedPolicy.layerTest()),
-          Layer.provide(
-            ServerSecretStore.layer.pipe(Layer.provide(layerConfig), Layer.provide(layerNode)),
-          ),
-          Layer.provide(ServerEnvironment.layerIdentity),
-          Layer.provide(layerConfig),
-          Layer.provide(SqlitePersistence.layerMemory),
-          Layer.provide(layerNode),
-        );
-        const { handler, dispose } = HttpRouter.toWebHandler(T4Http.layer, { disableLogger: true });
-        yield* Effect.addFinalizer(() => Effect.promise(dispose));
-        const services = yield* Layer.build(
-          Layer.mergeAll(managerLayer, layerAuth, layerNode, Layer.succeed(Clock.Clock, clock)),
-        );
-        const auth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
-        const box = yield* auth.issueSession({ scopes: [AuthOrchestrationOperateScope] });
-        const reader = yield* auth.issueSession({ scopes: [AuthOrchestrationReadScope] });
-        const post = (body: Buffer, token = box.token, length = body.byteLength) =>
-          Effect.promise(async () => {
-            const response = await handler(
-              new Request("http://t4.local/api/t4/internal/file-sync", {
-                method: "POST",
-                headers: {
-                  authorization: `Bearer ${token}`,
-                  "content-type": "application/octet-stream",
-                  "content-length": String(length),
-                },
-                body: new Uint8Array(body),
-              }),
-              Context.makeUnsafe(services.mapUnsafe),
-            );
-            return { status: response.status, body: (await response.json()) as unknown };
-          });
+
+        const refused = (operation: string, reason: string) => ({
+          error: expect.stringContaining(
+            `Session box ${operation} failed (box-1): ${reason}`,
+          ) as unknown,
+        });
+        for (const [route, file, status, body] of [
+          [
+            "artifact-sync",
+            sent("../.env"),
+            400,
+            refused("artifact-sync", "rejected unsafe artifact path '../.env'"),
+          ],
+          [
+            "artifact-sync",
+            { ...sent("AI-802/cut.txt"), sha256: "a".repeat(64) },
+            400,
+            refused("artifact-sync", "sha256 mismatch (expected aaa"),
+          ],
+          [
+            "artifact-sync",
+            sent("AI-802/out.txt/in.txt"),
+            500,
+            refused("artifact-sync-write", "failed writing artifact file"),
+          ],
+          [
+            "private-sync",
+            sent("AI-807/.env"),
+            400,
+            refused("private-sync", "rejected unsafe private path 'AI-807/.env'"),
+          ],
+          [
+            "private-sync",
+            sent("AI-807/over.bin", Buffer.alloc(32 * 1024 * 1024 + 1)),
+            413,
+            refused("private-sync-too-large", "private file 'AI-807/over.bin' exceeds"),
+          ],
+          [
+            "private-sync",
+            sent("AI-807/tokens.json/in.txt"),
+            500,
+            refused("private-sync-write", "non-directory blocking"),
+          ],
+        ] as const) {
+          expect(yield* post(route, file)).toEqual({ status, body });
+        }
+      }),
+  );
+
+  it.effect.each(BOX_FILE_PORTS)(
+    "takes several files of a box in one request and answers for each; a bad list writes nothing: %s (AI-912)",
+    (on) =>
+      Effect.gen(function* () {
+        const { homeDir, readerToken, post: postTo } = yield* startBoxFileRoutes(on);
+        const post = (body: Buffer, opts?: { readonly token?: string; readonly length?: number }) =>
+          postTo("file-sync", body, opts);
+        const fileBody = (
+          ...args: Parameters<typeof fileSyncBody> extends [string, ...infer R] ? R : never
+        ) => fileSyncBody("box-912", ...args);
         const onMserv = (area: string, rel: string) => NodePath.join(homeDir, area, "AI-912", rel);
         const textOnMserv = (area: string, rel: string) =>
           NodeFS.readFileSync(onMserv(area, rel), "utf8");
@@ -5643,19 +5814,19 @@ exit 0
         for (const [body, status] of [
           [Buffer.from("no list"), 400],
           [Buffer.from("{}\n"), 400],
-          [fileSyncBody([good], 2), 400],
-          [fileSyncBody([{ ...good, area: "secrets" }]), 400],
-          [fileSyncBody([good, { ...good, size: 4 }]), 400],
-          [fileSyncBody([good, { ...good, size: 2 }]), 400],
-          [Buffer.concat([fileSyncBody([good, withoutBytes(good)]), Buffer.from("x")]), 400],
-          [fileSyncBody(Array.from({ length: 33 }, () => good)), 400],
-          [fileSyncBody([good, ...Array.from({ length: 500 }, () => withoutBytes(good))]), 400],
+          [fileBody([good], 2), 400],
+          [fileBody([{ ...good, area: "secrets" }]), 400],
+          [fileBody([good, { ...good, size: 4 }]), 400],
+          [fileBody([good, { ...good, size: 2 }]), 400],
+          [Buffer.concat([fileBody([good, withoutBytes(good)]), Buffer.from("x")]), 400],
+          [fileBody(Array.from({ length: 33 }, () => good)), 400],
+          [fileBody([good, ...Array.from({ length: 500 }, () => withoutBytes(good))]), 400],
         ] as const) {
           expect((yield* post(body)).status).toBe(status);
         }
         const tooLong = 48 * 1024 * 1024 + 1;
-        expect((yield* post(fileSyncBody([good]), box.token, tooLong)).status).toBe(413);
-        expect((yield* post(fileSyncBody([good]), reader.token)).status).toBe(403);
+        expect((yield* post(fileBody([good]), { length: tooLong })).status).toBe(413);
+        expect((yield* post(fileBody([good]), { token: readerToken })).status).toBe(403);
         expect(NodeFS.existsSync(NodePath.join(homeDir, "artifacts"))).toBe(false);
 
         NodeFS.mkdirSync(NodePath.join(homeDir, "private/AI-912"), { recursive: true });
@@ -5665,7 +5836,7 @@ exit 0
         NodeFS.writeFileSync(onMserv("private", "blocked"), "a file");
         // Two pieces for the comparison, and a bit.
         const long = "a line of a log\n".repeat((2 * 1024 * 1024) / 16 + 1);
-        const answers: ReadonlyArray<readonly [unknown, T4SessionBoxManager.BoxFile]> = [
+        const answers: ReadonlyArray<readonly [unknown, BoxFile]> = [
           [{ state: "ok" }, good],
           [{ state: "ok" }, boxFile("private", "AI-912/new.txt", "private", { mode: 0o755 })],
           [{ state: "ok" }, boxFile("artifacts", "AI-912/empty.txt", "")],
@@ -5702,7 +5873,7 @@ exit 0
           [{ state: "ok" }, boxFile("private", "AI-912/twice.log", "first line")],
           [{ state: "ok" }, boxFile("private", "AI-912/twice.log", "first line, second line")],
         ];
-        expect(yield* post(fileSyncBody(answers.map(([, file]) => file)))).toEqual({
+        expect(yield* post(fileBody(answers.map(([, file]) => file)))).toEqual({
           status: 200,
           body: { ok: true, results: answers.map(([answer]) => answer) },
         });

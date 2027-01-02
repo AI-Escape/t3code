@@ -17,13 +17,12 @@ import {
 } from "./SessionBoxMockAgent.testkit.ts";
 import { findArtifactLinks } from "./sessionBoxArtifactLinks.ts";
 import { copyForRequest, inFileTurn, replaceFile } from "./sessionBoxFileWrites.ts";
+import { ARTIFACTS_FOLDER, PRIVATE_FOLDER } from "./sessionBoxHomeFiles.ts";
 import {
-  ARTIFACTS_FOLDER,
   artifactsToUnpack,
   type CopyLimits,
   collectSafeFiles,
   listTree,
-  PRIVATE_FOLDER,
   pullHomeFolders,
   pullLinkedArtifacts,
   restoreArtifactFiles,

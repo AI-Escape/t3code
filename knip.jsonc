@@ -63,6 +63,8 @@
         "src/t4/remote/session-box-checkpoint-worker.ts!",
         // t4 fork (AI-827): started as a thread by path.
         "src/t4/usage-store-worker.ts!",
+        // t4 fork (AI-923): the same.
+        "src/t4/remote/session-box-files-worker.ts!",
         "scripts/checkpoint-worker-pack.ts",
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",

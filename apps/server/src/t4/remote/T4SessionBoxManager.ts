@@ -79,30 +79,32 @@ import {
 } from "./sessionBoxArtifactRules.ts";
 import { sendChangedFolders, type SessionBoxFolderBundle } from "./sessionBoxDefaultsSync.ts";
 import {
-  COPY_WRITES_AT_ONCE,
-  copyForRequest,
-  inFileTurn,
-  writeFileAtomically,
-} from "./sessionBoxFileWrites.ts";
+  failedAnswer,
+  type BoxFileRoute,
+  type BoxFilesAnswer,
+  type SessionBoxFilesOptions,
+} from "./sessionBoxFiles.ts";
+import { SessionBoxFilesThread, type BoxFilesPort } from "./SessionBoxFilesThread.ts";
+import { copyForRequest, inFileTurn, writeFileAtomically } from "./sessionBoxFileWrites.ts";
 import {
   ARTIFACTS_FOLDER,
-  artifactsToUnpack,
-  collectSafeFiles,
-  hasSameContent,
   isExcludedPrivateDirSegment,
   isUnsafePrivateSegment,
-  listTree,
   normalizeSafePrivateRelPath,
   PRIVATE_FOLDER,
+} from "./sessionBoxHomeFiles.ts";
+import {
+  artifactsToUnpack,
+  collectSafeFiles,
+  listTree,
   pullHomeFolders,
   pullLinkedArtifacts,
   restoreArtifactFiles,
   restorePrivateFiles,
-  writeHomeFile,
-  type BoxFileContent,
   type HomeFileEntry,
   type NotedNames,
 } from "./sessionBoxHomeFolders.ts";
+import { normalizeSafeRelPath, SECRET_NAME_RE } from "./sessionBoxPaths.ts";
 import {
   ensureSessionBoxKeyPair,
   isProjectOptedIn,
@@ -145,12 +147,6 @@ export class T4SessionBoxError extends Schema.TaggedError<T4SessionBoxError>()(
     const scope = this.boxId ?? this.threadId ?? "session-box";
     return `Session box ${this.operation} failed (${scope}): ${this.reason}`;
   }
-}
-
-/** The HTTP status for a file a box sent and T3 did not take. */
-export function boxFileErrorStatus({ operation }: T4SessionBoxError): 400 | 413 | 500 {
-  if (operation === "artifact-sync" || operation === "private-sync") return 400;
-  return operation === "private-sync-too-large" ? 413 : 500;
 }
 
 export interface AwsLaunchInput {
@@ -324,40 +320,6 @@ export interface SharedHomeSyncResult {
   readonly sha256: string | null;
   readonly broadcastCount: number;
 }
-
-export interface ArtifactSyncInput {
-  readonly boxId: string;
-  readonly relPath: string;
-  readonly sha256: string;
-  readonly contentB64: string;
-}
-
-export interface PrivateSyncInput {
-  readonly boxId: string;
-  readonly relPath: string;
-  readonly sha256: string;
-  readonly contentB64: string;
-  readonly mode?: number | null | undefined;
-  readonly mtimeMs?: number | null | undefined;
-}
-
-/** A file as `/api/t4/internal/file-sync` brings it. */
-export interface BoxFile extends BoxFileContent {
-  readonly area: "artifacts" | "private";
-  readonly relPath: string;
-  readonly mode?: number | null | undefined;
-  readonly mtimeMs?: number | null | undefined;
-}
-
-export type BoxFileResult =
-  | {
-      /**
-       * `ok`: bytes came and mserv has them now. `have`: none came and mserv has the same content.
-       * `kept`: mserv's newer copy stays. `send`: none came and mserv needs them. `later`: not begun.
-       */
-      readonly state: "ok" | "have" | "kept" | "send" | "later";
-    }
-  | { readonly state: "refused"; readonly status: 400 | 413 | 500; readonly error: string };
 
 export interface PreviewPortLeaseInput {
   readonly boxId: string;
@@ -699,6 +661,8 @@ export interface T4SessionBoxManagerOptions {
   readonly homePullTimeoutMs?: number;
   /** First wait after a failed stopped-box pull; doubles up to an hour. */
   readonly homePullBackoffMs?: number;
+  /** For the thread that takes files from boxes. */
+  readonly boxFiles?: Omit<SessionBoxFilesOptions, "homeDir">;
   readonly isThreadActive?: (threadId: string) => Effect.Effect<boolean>;
 }
 
@@ -711,8 +675,6 @@ const MERGEABLE_SHARED_HOME_PATHS: ReadonlySet<string> = new Set([
   ".config/t4/design-preferences.md",
   ".config/t4/access-notes.md",
 ]);
-const SECRET_NAME_RE =
-  /(?:^|\/)(?:\.env(?:\..+)?|auth\.json|\.?credentials(?:[._-].*)?|.*\.pem|.*\.key|id_rsa.*|id_ed25519.*|.*secret.*|.*password.*|(?:oauth|access|refresh)[._-]?token.*|token|.*\.token|.*token.*\.(?:json|txt))$/i;
 const SAFE_ACCOUNT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const RESERVATION_LOCK_WAIT_MS = 10_000;
 export const SPOT_RECLAIM_SNAPSHOT_TIMEOUT_MS = 65_000;
@@ -754,8 +716,6 @@ const SPOT_RECLAIM_RESUME_NOTE =
   `off. ${RESTART_QUESTION_NOTE})`;
 const DEVBOX_EXEC_TIMEOUT_MS = 360_000;
 const MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
-// Cap on one /private-sync request body, not on what is kept: larger files come with the pull.
-const MAX_PRIVATE_SYNC_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_PRIVATE_BUNDLE_BYTES = 25 * 1024 * 1024;
 const MAX_BOOTSTRAP_BODY_BYTES = 512 * 1024 * 1024;
 const BOOTSTRAP_BODY_RESERVE_BYTES = 16 * 1024 * 1024;
@@ -788,10 +748,6 @@ const MAX_ARTIFACTS_RESTORE_FILES = 5_000;
 // Each try packs and throws away an archive of up to the whole budget while a thread waits.
 const ARTIFACTS_BUNDLE_SPLIT_TRIES = 6;
 const PRIVATE_RESTORE_WAIT_MS = 45_000;
-// The box waits for the whole answer, so what does not fit comes with its next request.
-const FILE_SYNC_START_LIMIT_MS = 5_000;
-// A box sends all its files one after the other, so one line can name them together.
-const PRIVATE_KEPT_LOG_DELAY_MS = 60_000;
 const MAX_PERSISTED_STAGED_ARTIFACTS = 200;
 const MAX_PERSISTED_STAGED_NATIVE_ATTACHMENTS = 200;
 const MAX_PERSISTED_STAGED_REQUEST_SECRETS = 200;
@@ -1939,23 +1895,6 @@ function sanitizeSlug(raw: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 60);
   return cleaned.length > 0 ? cleaned : `session-${NodeCrypto.randomBytes(4).toString("hex")}`;
-}
-
-/** Validates a relative path is strictly contained with no `..`, null bytes, or leading slash. */
-function normalizeSafeRelPath(relPath: string): string | null {
-  if (!relPath || relPath.includes("\0") || relPath.startsWith("/") || relPath.startsWith("\\")) {
-    return null;
-  }
-  const normalized = NodePath.posix.normalize(relPath.replaceAll("\\", "/"));
-  if (
-    normalized === "." ||
-    normalized === ".." ||
-    normalized.startsWith("../") ||
-    normalized.startsWith("/")
-  ) {
-    return null;
-  }
-  return normalized;
 }
 
 function isAllowedSharedHomePath(relPath: string): boolean {
@@ -3711,23 +3650,6 @@ function parseJsonObjectResult(raw: string):
  */
 type BootstrapDisk = "new" | "checked" | "unchecked";
 
-/**
- * A box forgets what it sent when its power goes, so after a start on its own disk it sends all of
- * `~/private` again, each file with its own time. Only the first content of a path is such a copy;
- * the next one is a change made on the box, also when `cp -p` gave it an old time.
- */
-interface PrivateResend {
-  /**
-   * Null: every path. On a new disk only what T3 put there after the start can come back, so this
-   * names those files, and all others are the session's own work.
-   */
-  readonly placedLate: Set<string> | null;
-  /** The hash of the first content per path, or null once the box sent another. */
-  readonly firstSha: Map<string, string | null>;
-  /** Files mserv had newer, for the log. */
-  kept: Set<string>;
-}
-
 /** How many files from the front fit `maxBytes` in a tar even if none of them compresses. */
 function countFittingUncompressed(files: ReadonlyArray<HomeFileEntry>, maxBytes: number): number {
   let bytes = 0;
@@ -3959,23 +3881,18 @@ export class T4SessionBoxManager extends Context.Service<
     readonly syncSharedHomeFromBox: (
       input: SharedHomeSyncInput,
     ) => Effect.Effect<SharedHomeSyncResult, T4SessionBoxError>;
-    readonly syncArtifactFromBox: (
-      input: ArtifactSyncInput,
-    ) => Effect.Effect<
-      { readonly ok: true; readonly path: string; readonly size: number },
-      T4SessionBoxError
-    >;
-    readonly syncPrivateFromBox: (
-      input: PrivateSyncInput,
-    ) => Effect.Effect<
-      { readonly ok: true; readonly path: string; readonly size: number },
-      T4SessionBoxError
-    >;
-    /** Takes several files of one box at once and answers for each, in the same order. */
-    readonly syncFilesFromBox: (input: {
-      readonly boxId: string;
-      readonly files: ReadonlyArray<BoxFile>;
-    }) => Effect.Effect<ReadonlyArray<BoxFileResult>>;
+    /** Hands files that came in on T3's own port to the thread that writes them (AI-923). */
+    readonly takeBoxFiles: (
+      route: BoxFileRoute,
+      body: Uint8Array<ArrayBuffer>,
+    ) => Effect.Effect<BoxFilesAnswer>;
+    /**
+     * Lets boxes send files to that thread itself. Gives the port, or null when it is not free. The
+     * thread stops with the scope.
+     */
+    readonly openBoxFilesPort: (
+      port: BoxFilesPort,
+    ) => Effect.Effect<number | null, never, Scope.Scope>;
     readonly leasePreviewPorts: (
       input: PreviewPortLeaseInput,
     ) => Effect.Effect<PreviewPortLeaseResult, T4SessionBoxError>;
@@ -4222,8 +4139,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     { readonly failures: number; readonly notBeforeMs: number }
   >();
   const restoringPrivateBoxes = new Set<string>();
-  // Kept through a stop: a box still sends files while it shuts down.
-  const privateResends = new Map<string, PrivateResend>();
+  const boxFiles = yield* Effect.acquireRelease(
+    Effect.sync(
+      () =>
+        new SessionBoxFilesThread({ ...options.boxFiles, homeDir }, (level, message, fields) => {
+          runFork(
+            level === "info" ? Effect.logInfo(message, fields) : Effect.logWarning(message, fields),
+          );
+        }),
+    ),
+    (thread) => Effect.promise(() => thread.close()),
+  );
   const restoringArtifactBoxes = new Set<string>();
   const linkedPullsInFlight = new Set<string>();
   const inFlightWakes = new Map<string, InFlightWake>();
@@ -6170,201 +6096,17 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     );
   });
 
-  /** A file's text from one of the two older routes as the file it stands for. */
-  const withBytes = <Input extends { readonly contentB64: string }>({
-    contentB64,
-    ...input
-  }: Input) => {
-    const bytes = Buffer.from(contentB64, "base64");
-    return { ...input, bytes, size: bytes.byteLength };
-  };
+  const takeBoxFiles: T4SessionBoxManager["Service"]["takeBoxFiles"] = (route, body) =>
+    copyForRequest({
+      try: (signal) => boxFiles.take(route, body, signal),
+      catch: failedAnswer,
+    }).pipe(Effect.catch(Effect.succeed));
 
-  const takeArtifact = Effect.fn("T4SessionBoxManager.takeArtifact")(function* (
-    input: Omit<BoxFile, "area"> & { readonly boxId: string },
-  ) {
-    const { bytes } = input;
-    const normRel = normalizeSafeRelPath(input.relPath);
-    if (normRel === null || SECRET_NAME_RE.test(normRel)) {
-      return yield* new T4SessionBoxError({
-        operation: "artifact-sync",
-        boxId: input.boxId,
-        reason: `rejected unsafe artifact path '${input.relPath}'`,
-      });
-    }
-    const actualSha = bytes === null ? input.sha256 : sha256Hex(bytes);
-    if (actualSha !== input.sha256) {
-      return yield* new T4SessionBoxError({
-        operation: "artifact-sync",
-        boxId: input.boxId,
-        reason: `sha256 mismatch (expected ${input.sha256}, got ${actualSha})`,
-      });
-    }
-    const artifactsRoot = NodePath.resolve(homeDir, "artifacts");
-    const destPath = NodePath.resolve(artifactsRoot, normRel);
-    if (!destPath.startsWith(`${artifactsRoot}${NodePath.sep}`)) {
-      return yield* new T4SessionBoxError({
-        operation: "artifact-sync",
-        boxId: input.boxId,
-        reason: "artifact path escapes ~/artifacts",
-      });
-    }
-    const state = yield* copyForRequest({
-      try: (signal) =>
-        inFileTurn(
-          destPath,
-          async () => {
-            const st = await NodeFS.promises.lstat(destPath).catch(() => null);
-            if (st?.isFile() && (await hasSameContent(destPath, st.size, input))) return "same";
-            if (bytes === null) return "needed";
-            await writeFileAtomically(destPath, bytes);
-            return "written";
-          },
-          signal,
-        ),
-      catch: (cause) =>
-        new T4SessionBoxError({
-          operation: "artifact-sync-write",
-          boxId: input.boxId,
-          reason: "failed writing artifact file",
-          cause,
-        }),
-    });
-    return { state, path: destPath, size: input.size } as const;
-  });
-
-  const syncArtifactFromBox: T4SessionBoxManager["Service"]["syncArtifactFromBox"] = Effect.fn(
-    "T4SessionBoxManager.syncArtifactFromBox",
-  )(function* (input) {
-    const { path, size } = yield* takeArtifact(withBytes(input));
-    return { ok: true, path, size } as const;
-  });
-
-  const noteKeptPrivate = (boxId: string, resend: PrivateResend, rel: string) => {
-    const isWaitingForLog = resend.kept.size > 0;
-    resend.kept.add(rel);
-    if (isWaitingForLog) return Effect.void;
-    return Effect.sleep(PRIVATE_KEPT_LOG_DELAY_MS).pipe(
-      Effect.andThen(
-        Effect.suspend(() => {
-          const names = [...resend.kept];
-          resend.kept = new Set();
-          return Effect.logInfo("t4 session box sent older ~/private files again; mserv's stay", {
-            boxId,
-            count: names.length,
-            names: names.slice(0, 20),
-          });
-        }),
-      ),
-      Effect.forkIn(managerScope),
-      Effect.asVoid,
-    );
-  };
-
-  const takePrivate = Effect.fn("T4SessionBoxManager.takePrivate")(function* (
-    input: Omit<BoxFile, "area"> & { readonly boxId: string },
-  ) {
-    const normRel = normalizeSafePrivateRelPath(input.relPath);
-    if (normRel === null) {
-      return yield* new T4SessionBoxError({
-        operation: "private-sync",
-        boxId: input.boxId,
-        reason: `rejected unsafe private path '${input.relPath}'`,
-      });
-    }
-    if (input.size > MAX_PRIVATE_SYNC_BYTES) {
-      yield* Effect.logWarning("t4 session box rejected oversized ~/private sync file", {
-        boxId: input.boxId,
-        path: normRel,
-        size: input.size,
-        maxBytes: MAX_PRIVATE_SYNC_BYTES,
-      });
-      return yield* new T4SessionBoxError({
-        operation: "private-sync-too-large",
-        boxId: input.boxId,
-        reason: `private file '${normRel}' exceeds ${MAX_PRIVATE_SYNC_BYTES} byte limit (${input.size} bytes)`,
-      });
-    }
-    const actualSha = input.bytes === null ? input.sha256 : sha256Hex(input.bytes);
-    if (actualSha !== input.sha256) {
-      return yield* new T4SessionBoxError({
-        operation: "private-sync",
-        boxId: input.boxId,
-        reason: `sha256 mismatch (expected ${input.sha256}, got ${actualSha})`,
-      });
-    }
-    const noted = privateResends.get(input.boxId);
-    const resend = noted?.placedLate?.has(normRel) === false ? undefined : noted;
-    const firstSha = resend?.firstSha.get(normRel);
-    // The same content again: the box missed the answer, or asked before it sent the bytes.
-    const isResent = resend !== undefined && (firstSha === undefined || firstSha === actualSha);
-    resend?.firstSha.set(normRel, isResent ? actualSha : null);
-    const outcome = yield* copyForRequest({
-      try: (signal) =>
-        writeHomeFile(PRIVATE_FOLDER, homeDir, normRel, input, {
-          mode: input.mode,
-          mtimeMs: input.mtimeMs,
-          keepNewer: isResent,
-          signal,
-        }),
-      catch: (cause) =>
-        new T4SessionBoxError({
-          operation: "private-sync-write",
-          boxId: input.boxId,
-          reason: "failed writing private file",
-          cause,
-        }),
-    });
-    if (!outcome.ok) {
-      return yield* new T4SessionBoxError({
-        operation: outcome.kind === "validation" ? "private-sync" : "private-sync-write",
-        boxId: input.boxId,
-        reason: outcome.reason,
-        ...(outcome.cause !== undefined ? { cause: outcome.cause } : {}),
-      });
-    }
-    // An error would make the box refuse to be saved; `PRIVATE_FOLDER` decides the last copy alike.
-    if (outcome.state === "kept" && resend !== undefined) {
-      yield* noteKeptPrivate(input.boxId, resend, normRel);
-    }
-    return outcome;
-  });
-
-  const syncPrivateFromBox: T4SessionBoxManager["Service"]["syncPrivateFromBox"] = Effect.fn(
-    "T4SessionBoxManager.syncPrivateFromBox",
-  )(function* (input) {
-    const { path, size } = yield* takePrivate(withBytes(input));
-    return { ok: true, path, size } as const;
-  });
-
-  const syncFilesFromBox: T4SessionBoxManager["Service"]["syncFilesFromBox"] = Effect.fn(
-    "T4SessionBoxManager.syncFilesFromBox",
-  )(function* ({ boxId, files }) {
-    const startedAt = yield* Clock.currentTimeMillis;
-    return yield* Effect.forEach(
-      files,
-      ({ area, ...file }) =>
-        Effect.gen(function* () {
-          if ((yield* Clock.currentTimeMillis) - startedAt >= FILE_SYNC_START_LIMIT_MS) {
-            return { state: "later" } as const;
-          }
-          const take = area === "private" ? takePrivate : takeArtifact;
-          const { state } = yield* take({ ...file, boxId });
-          if (state === "kept") return { state } as const;
-          if (state === "needed") return { state: "send" } as const;
-          return { state: file.bytes === null ? "have" : "ok" } as const;
-        }).pipe(
-          Effect.catchTags({
-            T4SessionBoxError: (error) =>
-              Effect.succeed({
-                state: "refused",
-                status: boxFileErrorStatus(error),
-                error: error.message,
-              } as const),
-          }),
-        ),
-      // More would only wait in the line for a copy slot, ahead of other boxes.
-      { concurrency: COPY_WRITES_AT_ONCE },
-    );
+  const openBoxFilesPort: T4SessionBoxManager["Service"]["openBoxFilesPort"] = Effect.fn(
+    "T4SessionBoxManager.openBoxFilesPort",
+  )(function* (port) {
+    yield* Effect.addFinalizer(() => Effect.promise(() => boxFiles.close()));
+    return yield* Effect.promise(() => boxFiles.openPort(port));
   });
 
   const leasePreviewPorts: T4SessionBoxManager["Service"]["leasePreviewPorts"] = Effect.fn(
@@ -7781,7 +7523,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     verifiedBootstrapByBox.delete(current.boxId);
     consecutiveSecretSyncFailures.delete(current.boxId);
     pendingCredentialRetryByBox.delete(current.boxId);
-    privateResends.delete(current.boxId);
+    boxFiles.boxGone(current.boxId);
     clearStagedUploadCacheForBox(current.boxId);
     yield* withBoxMetaLock(
       current.boxId,
@@ -8138,7 +7880,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           pendingCredentialRetryByBox.delete(box.boxId);
           bootstrapCompletionsByBox.delete(box.boxId);
           defaultsSyncByBox.delete(box.boxId);
-          privateResends.delete(box.boxId);
+          boxFiles.boxGone(box.boxId);
           sessionMetadataByThread.delete(box.threadId);
           clearStagedUploadCacheForBox(box.boxId);
           const members = attachedThreadsByBox.get(box.boxId);
@@ -9323,17 +9065,7 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
           homeDir,
           files,
           // The box sends these back in its next round, and that is not a change made on it either.
-          onPlacing: (rels, when) => {
-            const resend = privateResends.get(box.boxId);
-            if (resend === undefined) return;
-            // A new disk had nothing of its own there, so what came in between was T3's file or the
-            // session's change to it, and the next content is no first one.
-            if (resend.placedLate !== null && when === "after") return;
-            for (const rel of rels) {
-              resend.placedLate?.add(rel);
-              resend.firstSha.delete(rel);
-            }
-          },
+          onPlacing: (rels, when) => boxFiles.placing(box.boxId, rels, when),
           signal,
         }),
       catch: (cause) =>
@@ -9725,11 +9457,9 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
       .pipe(Effect.orElseSucceed(() => null));
 
     // The box can send as soon as it has its token.
-    privateResends.set(box.boxId, {
-      placedLate: opts.disk === "new" ? new Set() : null,
-      firstSha: new Map(),
-      kept: new Set(),
-    });
+    yield* Effect.promise(() =>
+      boxFiles.boxStarts(box.boxId, opts.disk === "new" ? "new" : "its own"),
+    );
     yield* Effect.tryPromise({
       try: () =>
         agentBootstrap(target, {
@@ -15360,9 +15090,8 @@ const make = Effect.fn("T4SessionBoxManager.make")(function* (
     syncDefaultsToRunningBoxes,
     syncPreviewPorts,
     syncSharedHomeFromBox,
-    syncArtifactFromBox,
-    syncPrivateFromBox,
-    syncFilesFromBox,
+    takeBoxFiles,
+    openBoxFilesPort,
     leasePreviewPorts,
     releasePreviewPorts,
     recordBoxEvent,
