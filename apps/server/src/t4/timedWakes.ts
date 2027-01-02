@@ -120,7 +120,8 @@ export interface TimedWakeRun {
   readonly unread: boolean;
   /** It used a tool or changed something after the wake, so the step may be done in part. */
   readonly acted: boolean;
-  readonly stopRequested: boolean;
+  /** Who stopped it with a Stop: the user, or another agent or T3. */
+  readonly stoppedBy: "user" | "other" | null;
   readonly failure: OrchestrationV2ProviderFailure | null;
 }
 
@@ -129,11 +130,16 @@ export interface TimedWakeHistory {
   readonly sent: boolean;
   /** In the order they ran; a queued one comes last. */
   readonly runs: ReadonlyArray<TimedWakeRun>;
+  /** The user wrote in the thread since. That may be "don't", so only they can have it tried again. */
+  readonly userWrote: boolean;
 }
 
 const decodeFailure = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ failure: OrchestrationV2ProviderFailure })),
 );
+
+/** `RUN_STOPPED_BY_USER_REASON` and Force stop. An agent's Stop names the agent. */
+const STOPPED_BY_USER = /^(?:stopped|force stopped) by user$/i;
 
 /** What a turn can contain without having done anything. */
 const HARMLESS_ITEMS = [
@@ -179,7 +185,28 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
     ORDER BY m.created_at, m.message_id
   `.pipe(NodeSqliteClient.readOnly);
   const first = sent[0];
-  if (first === undefined) return { sent: false, runs: [] } satisfies TimedWakeHistory;
+  if (first === undefined) {
+    return { sent: false, runs: [], userWrote: false } satisfies TimedWakeHistory;
+  }
+  const written = yield* sql<{
+    readonly id: string;
+    readonly text: string | null;
+    readonly attachments: number | null;
+  }>`
+    SELECT message_id AS id, json_extract(payload_json, '$.text') AS text,
+      json_array_length(payload_json, '$.attachments') AS attachments
+    FROM orchestration_v2_projection_messages
+    WHERE thread_id = ${wake.threadId} AND created_at > ${first.created_at} AND role = 'user'
+      AND json_extract(payload_json, '$.createdBy') = 'user'
+      AND json_extract(payload_json, '$.scheduledTaskId') IS NULL
+      AND json_extract(payload_json, '$.notification') IS NULL
+  `.pipe(NodeSqliteClient.readOnly);
+  // T3's Resume button sends an empty message.
+  const userWrote = written.some(
+    ({ id, text, attachments }) =>
+      !isResumeMessage({ id, text: text ?? "" }) &&
+      ((text ?? "").trim() !== "" || (attachments ?? 0) > 0),
+  );
   const carriers = new Map(
     sent.flatMap((row) => (row.run_id === null ? [] : [[row.run_id, row] as const])),
   );
@@ -195,7 +222,7 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
     readonly message_id: string;
     readonly message_text: string | null;
     readonly acted: number;
-    readonly stop_requested: number;
+    readonly stop_reason: string | null;
     readonly error_json: string | null;
   }>`
     SELECT r.run_id, r.ordinal, r.status, r.provider_instance_id, r.completed_at,
@@ -221,10 +248,12 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
               AND json_extract(w.payload_json, '$.messageId') < ${until}
           ), -1)
       ) AS acted,
-      EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_turn_items i
+      (
+        SELECT json_extract(i.payload_json, '$.message')
+        FROM orchestration_v2_projection_turn_items i
         WHERE i.run_id = r.run_id AND i.type = 'run_interrupt_request'
-      ) AS stop_requested,
+        LIMIT 1
+      ) AS stop_reason,
       (
         SELECT i.payload_json FROM orchestration_v2_projection_turn_items i
         WHERE i.run_id = r.run_id AND i.type = 'error' AND i.status = 'failed'
@@ -241,6 +270,10 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
     .filter((row) => row.run_id !== exceptRunId)
     .map((row) => {
       const carrier = carriers.get(row.run_id);
+      // Stop sends a message it dropped unread again, with its id after another (AI-96).
+      const again = row.message_id.indexOf(prefix);
+      const carriesWake =
+        carrier !== undefined || (again > 0 && row.message_id.slice(again) >= from);
       const runStartedAt = row.started_at === null ? null : Date.parse(row.started_at);
       const startedAt =
         runStartedAt === null || carrier === undefined
@@ -258,14 +291,19 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
           startedAt !== null &&
           (startedAt <= wake.dueAt + TIMED_WAKE_GRACE_MS ||
             carrier?.message_id.endsWith(":manual") === true),
-        carriesWake: carrier !== undefined,
+        carriesWake,
         resumes:
           row.continues !== null ||
           (row.message_text !== null &&
             isResumeMessage({ id: row.message_id, text: row.message_text })),
         unread: carrier?.item_status === "pending",
         acted: row.acted === 1 && carrier?.item_status !== "pending",
-        stopRequested: row.stop_requested === 1,
+        stoppedBy:
+          row.stop_reason === null
+            ? null
+            : STOPPED_BY_USER.test(row.stop_reason)
+              ? "user"
+              : "other",
         failure:
           row.status !== "failed" || row.error_json === null
             ? null
@@ -280,8 +318,11 @@ export const readTimedWakeHistory = Effect.fn("t4.timedWakes.history")(function*
         ? left.ordinal - right.ordinal
         : (left.endedAt ?? Number.POSITIVE_INFINITY) - (right.endedAt ?? Number.POSITIVE_INFINITY),
     );
-  return { sent: true, runs } satisfies TimedWakeHistory;
+  return { sent: true, runs, userWrote } satisfies TimedWakeHistory;
 });
+
+/** Whether the run was to do the step. Any other was asked for something else. */
+const isTry = (run: TimedWakeRun): boolean => run.carriesWake || run.resumes;
 
 /** The runs from the first one on that may have begun the step. */
 const runsSinceStart = (history: TimedWakeHistory): ReadonlyArray<TimedWakeRun> => {
@@ -293,17 +334,18 @@ const runsSinceStart = (history: TimedWakeHistory): ReadonlyArray<TimedWakeRun> 
 export const timedWakeStarted = (history: TimedWakeHistory): boolean =>
   runsSinceStart(history).length > 0;
 
-/** Nobody has to do or ask anything more: it was carried out, or a person stopped it. */
+/** Nobody has to do or ask anything more: it was carried out, or the user stopped it. */
 export const timedWakeDone = (history: TimedWakeHistory): boolean => {
-  const latest = history.runs.at(-1);
-  if (latest === undefined) return false;
+  const lastTry = history.runs.findLast(isTry);
+  if (lastTry === undefined) return false;
+  // A late turn was stopped for something else. One stopped before it started has no start.
   if (
-    latest.inTime &&
-    (latest.status === "rolled_back" || (latest.stopRequested && latest.endedAt !== null))
+    (lastTry.inTime || lastTry.startedAt === null) &&
+    lastTry.endedAt !== null &&
+    (lastTry.status === "rolled_back" || lastTry.stoppedBy === "user")
   )
     return true;
-  const finished = (run: TimedWakeRun) =>
-    run.status === "completed" && !run.unread && (run.carriesWake || run.resumes);
+  const finished = (run: TimedWakeRun) => run.status === "completed" && !run.unread && isTry(run);
   // After a start, a later turn was told to check how far the step got and to ask about the rest.
   return (
     history.runs.some((run) => run.inTime && finished(run)) ||
@@ -344,10 +386,7 @@ const describeStop = (run: TimedWakeRun, now: number): string => {
 /** Why it is not done, by the last turn that should have done it. */
 const whyNotDone = (history: TimedWakeHistory, now: number): string => {
   const stopped = history.runs.findLast(
-    (run) =>
-      run.endedAt !== null &&
-      (run.inTime || run.startedAt === null) &&
-      (run.carriesWake || run.resumes),
+    (run) => isTry(run) && run.endedAt !== null && (run.inTime || run.startedAt === null),
   );
   return stopped === undefined
     ? "the session was still busy with other work"
@@ -376,20 +415,22 @@ export const nextTimedWakeStep = (input: {
   const deadline = dueAt + TIMED_WAKE_GRACE_MS;
   const late = now > deadline;
   const wait: TimedWakeStep = { type: "wait", until: now + TIMED_WAKE_CHECK_MS };
+  const lastTry = history.runs.findLast(isTry);
   const latest = history.runs.at(-1);
-  if (latest === undefined) {
+  if (lastTry === undefined || latest === undefined) {
     if (late) return { type: "ask", why: "no agent could start on it within 10 minutes" };
     return history.sent ? wait : { type: "send", after: null };
   }
+  const done = timedWakeDone(history);
   if (latest.endedAt === null) {
     // One that began in time goes on however long it takes, and so does one that checks a begun step.
-    return !late || (latest.inTime && !latest.unread) || timedWakeStarted(history)
+    return done || !late || (latest.inTime && !latest.unread) || timedWakeStarted(history)
       ? wait
       : { type: "ask", why: whyNotDone(history, now) };
   }
   // A restart's continuation or a message put back in the queue comes right after the stop.
   const settling = now - latest.endedAt < FOLLOW_UP_MS;
-  if (timedWakeDone(history)) {
+  if (done) {
     return settling && latest.status !== "completed" ? wait : { type: "done" };
   }
   const why = whyNotDone(history, now);
@@ -405,7 +446,15 @@ export const nextTimedWakeStep = (input: {
   } else if (settling) {
     return wait;
   }
-  if (started || late || latest.status === "cancelled") return { type: "ask", why };
+  if (
+    started ||
+    late ||
+    history.userWrote ||
+    lastTry.status === "cancelled" ||
+    lastTry.stoppedBy !== null
+  ) {
+    return { type: "ask", why };
+  }
   return { type: "send", after: { runId: latest.runId, why } };
 };
 

@@ -39,8 +39,9 @@ type TurnMessage = Pick<
 >;
 
 /** The user's own words, as opposed to a resume, which the same button or API sends as the user. */
-const isOwnWord = (message: TurnMessage): boolean =>
+const isOwnWord = (message: TurnMessage, run: OrchestrationV2Run): boolean =>
   message.createdBy === "user" &&
+  run.manualContinuationOfRunId === undefined &&
   message.scheduledTaskId === undefined &&
   message.notification === undefined &&
   !isResumeMessage(message);
@@ -58,7 +59,7 @@ const notDoneNote = (wake: TimedWake, now: number, ownWord: boolean): string =>
   [
     `Note from T3: a step of this thread was right only at ${formatPacificTime(wake.dueAt, now)} and was not done then. It is ${formatPacificTime(now, now)} now.`,
     ownWord
-      ? `The user has an open question about it. If the message below says what to do with the step, first close that question with ${closing(wake)}, then do as it says, and do the step at most once. If it does not, leave the step and the question alone.`
+      ? `T3 asks the user about it. If the message below says what to do with the step, first close that question with ${closing(wake)}, then do as it says, and do the step at most once. If it does not, leave the step and the question alone.`
       : "Do not do it now, also when earlier messages here ask for it. The user is being asked about it, and the answer comes as a new message. Do not ask again. Carry on with any other work you have.",
     quoted(wake),
   ].join("\n");
@@ -95,7 +96,7 @@ export const timedWakeTurnNote = Effect.fn("t4.timedWakeNotes.turn")(function* (
   readonly now: number;
 }) {
   const { sql, threadId, run, message, now } = input;
-  const ownWord = isOwnWord(message);
+  const ownWord = isOwnWord(message, run);
   const notes: Array<string> = [];
   for (const wake of yield* readTimedWakes(sql, threadId)) {
     if (now < wake.dueAt) continue;
@@ -111,7 +112,9 @@ export const timedWakeTurnNote = Effect.fn("t4.timedWakeNotes.turn")(function* (
     const history = yield* readTimedWakeHistory(sql, wake, run.id);
     if (timedWakeDone(history)) continue;
     const started = timedWakeStarted(history);
-    if (!started && now <= wake.dueAt + TIMED_WAKE_GRACE_MS) continue;
+    // Still in time, T3 tries again by itself, but not once the user wrote.
+    const tried = history.runs.some((other) => other.carriesWake && other.endedAt !== null);
+    if (!started && now <= wake.dueAt + TIMED_WAKE_GRACE_MS && !(ownWord && tried)) continue;
     notes.push(started ? startedNote(wake, now, ownWord) : notDoneNote(wake, now, ownWord));
   }
   if (notes.length > 0) return notes.join("\n\n");

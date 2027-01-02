@@ -517,6 +517,10 @@ would have rebooted the server then, without asking.
 - **Only a turn that began in time can have done it.** A later one is told not to do the step, so the
   work it does instead says nothing about it. The note and the run's start use the same moment:
   otherwise a turn that starts at the ten minutes could do the step and still be asked about.
+- **After the user stepped in, T3 never starts the step again by itself.** Their Stop ends it, unless
+  they resume. Once they wrote in the thread, or another agent stopped the turn, T3 asks instead of
+  trying another model: what they wrote may be "don't". All of this goes by the last turn that had to
+  do the step, because any message makes a newer one.
 - **Another model is tried only when T3 does not resume the session in time.** A limit that resets
   within minutes stays with the resume (AI-838). Each send names the run it follows (`ifLatestRunId`)
   and is refused when another one started meanwhile, so the two never both do the step.

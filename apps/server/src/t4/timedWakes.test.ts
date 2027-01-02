@@ -405,7 +405,7 @@ it.effect("a limit that lasts until tomorrow: another model does the wake, once 
 );
 
 it.effect("no model has quota left: the user is asked, and it is never sent later", () =>
-  scenario(({ sent, end, task }) =>
+  scenario(({ sent, end, task, cards, threads }) =>
     Effect.gen(function* () {
       yield* TestClock.adjust("605 seconds");
       yield* end("failed");
@@ -413,7 +413,14 @@ it.effect("no model has quota left: the user is asked, and it is never sent late
       yield* end("failed");
       yield* TestClock.adjust("1 minute");
       yield* end("failed");
+      // Put away meanwhile, the session comes back for the question.
+      yield* threads.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("command:archive"),
+        threadId,
+      });
       yield* TestClock.adjust("1 minute");
+      assert.lengthOf(yield* cards, 1);
       assert.deepEqual(
         (yield* sent).map(({ model }) => model),
         ["gemini-4-neon", "claude-opus-5-6", "gpt-6.3-astra"],
@@ -714,15 +721,91 @@ const resumeButton = Effect.fnUntraced(function* (
   });
 });
 
+const DONT = message({
+  id: "own",
+  text: "Do not reboot tonight, the backup is running.",
+  createdBy: "user",
+});
+
+it.effect("the user stops it: it is over, also after they write, unless they resume it", () =>
+  scenario(({ threads, runs, sent, end, task, cards }) =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust("605 seconds");
+      const stop = Effect.fnUntraced(function* () {
+        const run = (yield* runs).at(-1)!;
+        yield* threads.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make(`command:stop:${run.id}`),
+          threadId,
+          runId: run.id,
+        });
+        return run;
+      });
+      yield* resumeButton(threads, yield* stop());
+      // The resumed turn meets a limit, so another model does it.
+      yield* end("failed");
+      yield* TestClock.adjust("1 minute");
+      assert.deepEqual(
+        (yield* sent).map(({ model }) => model),
+        ["gemini-4-neon", "claude-opus-5-6"],
+      );
+      yield* stop();
+      yield* threads.sendToThread(DONT);
+      yield* end("completed");
+      yield* TestClock.adjust("20 minutes");
+      assert.lengthOf(yield* sent, 3);
+      assert.lengthOf(yield* cards, 0);
+      assert.isNull(yield* task);
+    }),
+  ),
+);
+
+it.effect("another agent stops it: the user is asked", () =>
+  scenario(({ threads, runs, sent, cards }) =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust("605 seconds");
+      yield* threads.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("command:agent-stop"),
+        threadId,
+        runId: (yield* runs).at(-1)!.id,
+        reason: "Stopped by an agent: the deploy comes first",
+      });
+      yield* TestClock.adjust("3 minutes");
+      assert.lengthOf(yield* sent, 1);
+      assert.lengthOf(yield* cards, 1);
+    }),
+  ),
+);
+
+it.effect("the user writes before another model takes it over: they are asked", () =>
+  scenario(({ threads, sent, end, cards }) =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust("605 seconds");
+      yield* end("failed");
+      yield* threads.sendToThread(DONT);
+      yield* end("completed");
+      yield* TestClock.adjust("3 minutes");
+      assert.lengthOf(yield* sent, 2);
+      assert.lengthOf(yield* cards, 1);
+    }),
+  ),
+);
+
 it.effect("whatever restarts the session hours later, the agent is told not to do the step", () =>
   scenario(
     ({ threads, service, end, task, runTurn, cards }) =>
       Effect.gen(function* () {
         yield* TestClock.adjust("605 seconds");
-        const stopped = yield* end("failed");
-        yield* TestClock.adjust("1 minute");
-        assert.isNull((yield* task)?.next);
+        yield* end("failed");
         yield* runTurn;
+        yield* threads.sendToThread(
+          message({ id: "own-in-time", text: "Is the backup done?", createdBy: "user" }),
+        );
+        assert.include(yield* runTurn, "was not done then. It is 11:00 AM PT now.");
+        yield* TestClock.adjust("2 minutes");
+        assert.isNull((yield* task)?.next);
+        const stopped = yield* end("failed");
         yield* TestClock.setTime(Date.parse("2027-01-01T21:55:00.000Z"));
         yield* resumeButton(threads, stopped);
         const read = [yield* runTurn];

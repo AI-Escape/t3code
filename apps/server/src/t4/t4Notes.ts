@@ -28,11 +28,10 @@ export const LIMIT_RESET_OPENING =
   "(Thread tools: your last turn stopped on the provider's usage limit, and it has reset.";
 
 /**
- * t4 fork (AI-889): a message that only makes a stopped session go on, so it asks for nothing new:
- * T3's Resume button sends no text, every other resume one of these openings or a note.
+ * t4 fork (AI-889): a message that only makes a stopped session go on, so it asks for nothing new.
+ * T3's Resume button sends no text, and its run names the one it goes on with.
  */
 export const isResumeMessage = (message: { readonly id: string; readonly text: string }): boolean =>
-  message.text.trim() === "" ||
   opensWith(message.text, "Continue where you left off.") ||
   opensWith(message.text, LIMIT_RESET_OPENING) ||
   isT4Note(message);
