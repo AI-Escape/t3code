@@ -11,6 +11,7 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import { isLongLivedBranchName } from "@t3tools/shared/git";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -1930,16 +1931,17 @@ export const layer = McpToolAccess.toLayer(T4Toolkit, {
                   !isRetired(thread) &&
                   !ledger.isReleaseManager(branchWorld, thread),
               );
-              if (onBranch.length === 0) {
+              // No PM owns a shared branch (`staging`): the one above the owner has no part in it.
+              if (onBranch.length === 0 && !isLongLivedBranchName(base)) {
                 const above = new Map<string, Shell>();
                 for (const ownerId of byOwner.keys()) {
                   const pm = pmAbove(ownerId);
                   if (pm !== undefined && !told.has(pm.id)) above.set(pm.id, pm);
                 }
                 onBranch = [...above.values()];
-              }
-              if (onBranch.length === 0) {
-                notes.push(`no open thread works on \`${base}\` - tell its PM yourself`);
+                if (onBranch.length === 0) {
+                  notes.push(`no open thread works on \`${base}\` - tell its PM yourself`);
+                }
               }
               for (const target of onBranch) {
                 told.add(target.id);

@@ -110,6 +110,9 @@ const CROSS_PARENT = ThreadId.make("t4-parent-cross");
 const GRANDCHILD = ThreadId.make("t4-grandchild-0001");
 const MID_PARENT = ThreadId.make("t4-midparent-0001");
 const RM_CHILD = ThreadId.make("t4-rm-child-0001");
+const SHARED_CHILD = ThreadId.make("t4-shared-child-0001");
+const CROSS_PM = ThreadId.make("t4-pm-cross");
+const HELPER = ThreadId.make("t4-helper-0001");
 const OTHER_PROJECT = ProjectId.make("project:other-pm");
 const linkedTo = (number: number, baseBranch: string) => ({
   host: "github.com",
@@ -205,6 +208,44 @@ const shells = new Map([
     {
       ...McpToolAccessTestkit.liveThreadShell(RM_CHILD),
       title: "Fix merge conflict",
+    },
+  ],
+  [
+    SHARED_CHILD,
+    {
+      ...McpToolAccessTestkit.liveThreadShell(SHARED_CHILD),
+      title: "USA-30 Theme",
+      pullRequests: [
+        linkedTo(4400, "staging"),
+        linkedTo(4401, "staging"),
+        linkedTo(4402, "feature/parts"),
+        linkedTo(4403, "feature/edi"),
+        linkedTo(4404, "main"),
+      ],
+    } as never,
+  ],
+  [
+    CROSS_PM,
+    {
+      ...McpToolAccessTestkit.liveThreadShell(CROSS_PM),
+      projectId: OTHER_PROJECT,
+      title: "PM: USA-29 Parts",
+      branch: "feature/parts",
+      worktreePath: "/t3/worktrees/parts",
+    },
+  ],
+  [
+    HELPER,
+    {
+      ...McpToolAccessTestkit.liveThreadShell(HELPER),
+      title: "Check the EDI mapping",
+      branch: "feature/edi",
+      worktreePath: "/t3/worktrees/edi",
+      lineage: {
+        rootThreadId: BRANCH_PM,
+        parentThreadId: BRANCH_PM,
+        relationshipToParent: "subagent" as const,
+      },
     },
   ],
   [
@@ -702,6 +743,73 @@ it.effect(
       });
       expect(delivered).toEqual([]);
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a merge into a shared branch reaches no PM who only launched its owner (AI-896)", () =>
+  Effect.gen(function* () {
+    const store = yield* T4Store.T4Store;
+    // Most release managers have no branch recorded, so theirs cannot tell a shared base apart.
+    expect(shells.get(RM)!.branch).toBeNull();
+    yield* store.recordHandoff({
+      kind: "spawn",
+      fromThreadId: CROSS_PM,
+      fromTitle: "PM: USA-29 Parts",
+      toThreadId: SHARED_CHILD,
+      projectId: McpToolAccessTestkit.liveThreadShell(SHARED_CHILD).projectId,
+      summary: "Own USA-30",
+    });
+    yield* call(WAITER, "release_queue", { waitFor: { pr: 4400 } });
+    const merge = (pr: number) => {
+      delivered.length = 0;
+      return call(RM, "release_queue", { prs: [{ pr, state: "merged", owner: "USA-30 Theme" }] });
+    };
+
+    const shared = yield* merge(4400);
+    expect(shared.body.notified).toEqual([
+      'merged: "USA-30 Theme" (#4400)',
+      'merged (waiting): "USA-455 Waits" (#4400)',
+    ]);
+    expect(delivered.map((d) => d.to)).toEqual([SHARED_CHILD, WAITER]);
+    expect(delivered[0]!.text).toContain(
+      "into `staging`. Stay; your issue closes when that branch ships.",
+    );
+    expect(shared.body.notes.join("\n")).not.toContain("no open thread works on");
+
+    // A thread whose own checkout is on the shared branch still hears it.
+    yield* Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const other = shells.get(OTHER)!;
+        shells.set(OTHER, { ...other, branch: "staging", worktreePath: "/t3/worktrees/staging" });
+        return other;
+      }),
+      () =>
+        Effect.gen(function* () {
+          const onStaging = yield* merge(4401);
+          expect(onStaging.body.notified).toEqual([
+            'merged: "USA-30 Theme" (#4401)',
+            'merged into staging: "USA-10 Other" (#4401)',
+          ]);
+        }),
+      (other) => Effect.sync(() => shells.set(OTHER, other)),
+    );
+
+    // A feature branch still reaches its PM, in another project too.
+    const feature = yield* merge(4402);
+    expect(feature.body.notified).toEqual([
+      'merged: "USA-30 Theme" (#4402)',
+      'merged into feature/parts: "PM: USA-29 Parts" (#4402)',
+    ]);
+
+    // A helper agent shares its parent's checkout: only the parent hears it.
+    const besideHelper = yield* merge(4403);
+    expect(besideHelper.body.notified).toEqual([
+      'merged: "USA-30 Theme" (#4403)',
+      'merged into feature/edi: "USA-3133 EDI" (#4403)',
+    ]);
+
+    yield* merge(4404);
+    expect(delivered).toEqual([]);
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect(

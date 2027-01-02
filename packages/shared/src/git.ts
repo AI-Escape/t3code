@@ -130,6 +130,11 @@ export function isTemporaryWorktreeBranch(refName: string): boolean {
   return TEMP_WORKTREE_BRANCH_PATTERN.test(refName.trim().toLowerCase());
 }
 
+// t4 fork: the integration and release branches a repository shares; no one thread owns them.
+const LONG_LIVED_BRANCH =
+  /^(?:main|master|staging|stage|dev|develop|development|production|prod|release|beta|canary|next|qa|uat|trunk|integration|t4|releases?\/.*)$/i;
+export const isLongLivedBranchName = (ref: string): boolean => LONG_LIVED_BRANCH.test(ref);
+
 const stripGitSuffix = (path: string) => path.replace(/\.git$/i, "");
 
 function canonicalPathSegment(segment: string): string {

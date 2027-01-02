@@ -3,6 +3,7 @@
  * of them polls it: a release manager's handoffs and wakes carry its queue and debts.
  */
 import { ProjectId, ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import { isLongLivedBranchName } from "@t3tools/shared/git";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -399,11 +400,14 @@ export const baseBranchOf = (
 export const isFeatureBranch = (base: string, releaseBranch: string | null): boolean =>
   base !== releaseBranch && base !== "main" && base !== "master";
 
-/** The open threads working on `branch` in its project, in a worktree of their own. */
+/**
+ * The open threads working on `branch` in its project, in a worktree of their own. A helper agent
+ * shares its parent's checkout, and the parent hears it.
+ */
 export const branchThreads = <
   T extends Pick<
     OrchestrationV2ThreadShell,
-    "id" | "projectId" | "branch" | "worktreePath" | "archivedAt" | "deletedAt"
+    "id" | "projectId" | "branch" | "worktreePath" | "archivedAt" | "deletedAt" | "lineage"
   >,
 >(
   threads: ReadonlyArray<T>,
@@ -415,6 +419,7 @@ export const branchThreads = <
       thread.projectId === projectId &&
       thread.branch === branch &&
       thread.worktreePath !== null &&
+      thread.lineage.relationshipToParent !== "subagent" &&
       thread.archivedAt === null &&
       thread.deletedAt === null,
   );
@@ -440,7 +445,7 @@ export const featureMergeNotice = (
   const tail = note ? ` ${note}` : "";
   switch (to) {
     case "owner":
-      return `merged: ${list} into \`${base}\` - no release ride. Stay; your issue closes when that branch ships.${tail}`;
+      return `merged: ${list} into \`${base}\`${isLongLivedBranchName(base) ? "" : " - no release ride"}. Stay; your issue closes when that branch ships.${tail}`;
     case "branch":
       return `merged into your branch \`${base}\`: ${list}. Bring it into your checkout. Its owner stays until your branch ships.${tail}`;
     case "waiter":
