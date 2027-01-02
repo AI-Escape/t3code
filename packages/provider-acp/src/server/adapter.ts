@@ -195,9 +195,13 @@ const ACP_HOST_SLEEP_TOLERANCE_MILLIS = 10_000;
 
 // pi-agent-core agents (oh-my-pi) end a turn while background work runs and reject
 // prompts until it finishes; the prompt is resent rather than failing the turn.
+// t4 fork (AI-958): agy refuses a prompt while a tool waits for its permission, and says to
+// send it again. T3 can grant that permission itself just after the steer left.
 function isAgentBusyPromptError(error: EffectAcpErrors.AcpError): boolean {
   return (
-    error._tag === "AcpRequestError" && error.errorMessage.startsWith("Agent is already processing")
+    error._tag === "AcpRequestError" &&
+    (error.errorMessage.startsWith("Agent is already processing") ||
+      error.errorMessage.includes("is waiting for a permission or question answer"))
   );
 }
 
