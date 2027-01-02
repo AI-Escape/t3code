@@ -79,7 +79,7 @@ import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { QUESTION_POSTED_NOTE } from "./questionsAsMessages.ts";
 import { accountStateWritten } from "./accountStateFile.ts";
 import { markClaudeAccountExhausted, resetClaudeAccountState } from "./claudeAccounts.ts";
-import { bookedLogin, findStart, resetResumePace, takeStart } from "./limitResumePace.ts";
+import { bookedLogin, findStart, resetResumePace, takeStart, setLine } from "./limitResumePace.ts";
 import { codexAccountSessionId, resetCodexAccountState } from "./codexAccounts.ts";
 import * as T4Config from "./T4Config.ts";
 import * as T4ColdArchive from "./T4ColdArchive.ts";
@@ -1626,6 +1626,37 @@ it.effect(
           retryAfterMs: null,
         },
       );
+
+      // AI-885: a click goes ahead of those nobody wrote in, and behind a release manager.
+      resetResumePace();
+      const inLine = (group: number, nowMs: number) =>
+        setLine(
+          [
+            {
+              request: { threadId: "waits", instanceId: "claudeAgent", model: "test-model" },
+              place: { group, wordMs: 0, sinceMs: 0 },
+            },
+          ],
+          nowMs,
+        );
+      inLine(1, yield* Effect.sync(Date.now));
+      const behind = yield* post({ items: items("claudeAgent", 1, 2), probe: false });
+      expect(behind.body.granted).toEqual([]);
+      expect(behind.body.retryAfterMs).toBeGreaterThan(4_000);
+      inLine(3, yield* Effect.sync(Date.now));
+      const before = yield* post({ items: items("claudeAgent", 1, 2), probe: false });
+      expect(before.body).toMatchObject({ granted: ids("claudeAgent", 1, 2), retryAfterMs: null });
+      // A click that got no place is expected again, and those behind it leave the place free then.
+      resetResumePace();
+      const asked = yield* Effect.sync(Date.now);
+      inLine(1, asked);
+      yield* post({ items: items("claudeAgent", 1, 1), probe: false });
+      inLine(3, asked);
+      const sweeps = (threadId: string, group: number) =>
+        findStart({ threadId, instanceId: "claudeAgent", model: "test-model" }, asked + 10_000, {
+          place: { group, wordMs: 0, sinceMs: 0 },
+        }).login;
+      expect([sweeps("waits", 3), sweeps("release-manager", 1)]).toEqual([undefined, "a"]);
 
       // A refused probe marks its login, so the next probe goes to another one, until none is left.
       resetResumePace();

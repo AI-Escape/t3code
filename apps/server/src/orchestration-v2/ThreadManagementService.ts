@@ -187,6 +187,8 @@ export interface ThreadManagementSendInput {
   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
   /** t4 fork (AI-889): refused unless this is still the last run that started in the thread. */
   readonly ifLatestRunId?: RunId;
+  /** t4 fork (AI-885): when this timer was due; see `message.dispatch`. */
+  readonly timerDueAt?: string;
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }
@@ -1144,6 +1146,7 @@ const make = Effect.gen(function* () {
       ...(input.freshContext ? { freshContext: true } : {}),
       ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
       ...(input.ifLatestRunId === undefined ? {} : { ifLatestRunId: input.ifLatestRunId }),
+      ...(input.timerDueAt === undefined ? {} : { timerDueAt: input.timerDueAt }),
       dispatchMode,
       ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
       ...(mode === "queue" ? { explicitQueue: true as const } : {}),

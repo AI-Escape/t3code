@@ -12,8 +12,6 @@ import * as TestClock from "effect/testing/TestClock";
 import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../src/orchestration-v2/ThreadManagementService.ts";
-import * as UsageLimitRecoveryWorker from "../src/orchestration-v2/UsageLimitRecoveryWorker.ts";
-import * as Scheduler from "../src/scheduling/Scheduler.ts";
 import * as ServerSettings from "../src/serverSettings.ts";
 import { resetClaudeAccountState } from "../src/t4/claudeAccounts.ts";
 import { resetCodexAccountState } from "../src/t4/codexAccounts.ts";
@@ -24,9 +22,9 @@ import {
 } from "../src/t4/remote/sessionBoxConversations.ts";
 import * as T4Delivery from "../src/t4/T4Delivery.ts";
 import * as T4Http from "../src/t4/T4Http.ts";
-import * as T4LedgerTestkit from "../src/t4/T4Ledger.testkit.ts";
 import * as T4Sql from "../src/t4/T4Sql.ts";
 import * as T4Store from "../src/t4/T4Store.ts";
+import { limitSweep } from "../testkit/story/LimitSweep.ts";
 import { Provider, Story, type StoryOptions, Thread } from "../testkit/story/Story.ts";
 
 describe("Spec: Delegated Completion Delivery", () => {
@@ -612,30 +610,7 @@ describe("A delegated child that a usage limit stops [AI-856]", () => {
       ),
       ServerSettings.ServerSettingsService,
     );
-    const sweep = Story.server(
-      "usage-limit recovery sweep",
-      Effect.gen(function* () {
-        let run: Effect.Effect<void> = Effect.void;
-        yield* Layer.build(
-          UsageLimitRecoveryWorker.layer.pipe(
-            Layer.provide(
-              Layer.succeed(Scheduler.Scheduler, {
-                register: Effect.fnUntraced(function* <E, R>(
-                  _name: string,
-                  work: Effect.Effect<void, E, R>,
-                ) {
-                  const context = yield* Effect.context<R>();
-                  run = work.pipe(Effect.provideContext(context), Effect.orDie);
-                }),
-              }),
-            ),
-            Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, settings)),
-            Layer.provide(T4LedgerTestkit.layerMemory),
-          ),
-        );
-        yield* run;
-      }).pipe(Effect.scoped),
-    );
+    const sweep = limitSweep(settings);
     const story = Story.make({
       name: "delegated-limit",
       ...storyOptions,

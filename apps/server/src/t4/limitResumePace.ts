@@ -3,6 +3,7 @@ import * as DateTime from "effect/DateTime";
 import { CLAUDE_INSTANCE_ID, claudeProcessAccount, isFableModel } from "./claudeAccounts.ts";
 import { CODEX_INSTANCE_ID } from "./codexAccounts.ts";
 import { accountPoolLogins } from "./limitCapacity.ts";
+import { CLICKED_PLACE, comparePlaces, type LinePlace } from "./limitResumeOrder.ts";
 
 /**
  * t4 fork: ~20 limit-stopped threads at once used a fresh 5-hour window in minutes (usa-rs,
@@ -83,6 +84,20 @@ interface StartOptions {
   readonly logins?: LoginReader;
   /** Logins that take nothing before the given time. */
   readonly holds?: ReadonlyMap<string, number>;
+  /** Where the thread stands: a place goes to those ahead of it first. */
+  readonly place?: LinePlace;
+}
+
+/** Waits for a place. Its own is null until the sweep has read the order of all. */
+export interface InLine {
+  readonly request: StartRequest;
+  readonly place: LinePlace | null;
+}
+
+/** A session a usage limit stopped, and when it may go on. */
+export interface StoppedSession {
+  readonly request: StartRequest;
+  readonly dueAt: number;
 }
 
 const SINGLE_LOGIN = "main";
@@ -92,11 +107,23 @@ const HOLD_MS = 2 * 60_000;
 const PROCESS_START_MS = 30 * 60_000;
 const HINT_MAX_AGE_MS = 15 * 60_000;
 const LOW_WEEK_USED_PERCENT = 90;
+// The sweep runs within one scheduler tick of a free place.
+const ASK_AGAIN_MS = 5_000;
+// The sweep renews the line at least once a minute while somebody waits. One that fails must not
+// keep the places from those who ask.
+const LINE_MAX_AGE_MS = 3 * 60_000;
+// The dashboard asks again at the time it was told, give or take its own work.
+const CLICK_GRACE_MS = 15_000;
 
 let starts: ReadonlyArray<Start> = [];
 const bookings = new Map<string, { readonly start: Start; readonly by: Booker }>();
 const weeklyUse = new Map<string, { readonly usedPercent: number; readonly expiresAt: number }>();
 const refusedUntil = new Map<string, number>();
+// t4 fork (AI-885): both as the sweep last read them. Who waits is stored with each queued message.
+let line: { readonly waiting: ReadonlyArray<InLine>; readonly at: number } = { waiting: [], at: 0 };
+let stopped: ReadonlyArray<StoppedSession> | null = null;
+/** Sessions a person resumes by hand, and when the dashboard asks for their place again. */
+const clicked = new Map<string, { readonly request: StartRequest; readonly askedAt: number }>();
 
 type WeeklyWindow = "seven_day" | "fable";
 
@@ -191,11 +218,66 @@ const choicesOf = (request: StartRequest, nowMs: number, logins: LoginReader) =>
   );
 };
 
+const isExpected = ({ askedAt }: { readonly askedAt: number }, nowMs: number) =>
+  askedAt - nowMs <= ASK_AGAIN_MS && nowMs - askedAt <= CLICK_GRACE_MS;
+
+/** The place of a thread, which a person's click can move up. */
+export const withClick = (threadId: string, place: LinePlace, nowMs: number): LinePlace => {
+  const click = clicked.get(threadId);
+  return click !== undefined && isExpected(click, nowMs) && comparePlaces(CLICKED_PLACE, place) < 0
+    ? CLICKED_PLACE
+    : place;
+};
+
+/** Who gets a place of `instanceId` before `place`. */
+const ahead = (
+  instanceId: string,
+  place: LinePlace,
+  nowMs: number,
+): ReadonlyArray<StartRequest> => {
+  const isFresh = (atMs: number) => nowMs - atMs <= LINE_MAX_AGE_MS;
+  // Those whose reset came after the last sweep join the line with the next one.
+  const joining = (stopped ?? [])
+    .filter(({ dueAt }) => dueAt > line.at && dueAt <= nowMs && isFresh(dueAt))
+    .map(({ request }): InLine => ({ request, place: null }));
+  const clicks = [...clicked.values()]
+    .filter((click) => isExpected(click, nowMs))
+    .map(({ request }): InLine => ({ request, place: CLICKED_PLACE }));
+  return [...(isFresh(line.at) ? line.waiting : []), ...joining, ...clicks]
+    .filter(
+      (other) =>
+        other.request.instanceId === instanceId &&
+        (other.place === null || comparePlaces(other.place, place) < 0),
+    )
+    .map(({ request }) => request);
+};
+
+/**
+ * Whether somebody ahead of `place` could start on this login now. Only then does the place stay
+ * free: the sweep gives it to them within a tick.
+ */
+const goesToAnother = (
+  request: StartRequest,
+  place: LinePlace,
+  key: string,
+  nowMs: number,
+  pace: ResumePace,
+  logins: LoginReader,
+): boolean =>
+  ahead(request.instanceId, place, nowMs).some(
+    (other) =>
+      other.threadId !== request.threadId &&
+      !isBooked(other.threadId, other.instanceId, nowMs) &&
+      choicesOf(other, nowMs, logins).some(
+        (login) => login.key === key && nextSlotAt(other, login, nowMs, pace) <= nowMs,
+      ),
+  );
+
 /** Where `request` would start now. Books nothing. */
 export const findStart = (
   request: StartRequest,
   nowMs: number,
-  { by = "t3", pace = resumePace(), logins = loginReader(), holds }: StartOptions = {},
+  { by = "t3", pace = resumePace(), logins = loginReader(), holds, place }: StartOptions = {},
 ): StartOutcome => {
   const booking = bookings.get(request.threadId);
   const choices = choicesOf(request, nowMs, logins);
@@ -214,8 +296,10 @@ export const findStart = (
       nextSlotAt(request, login, nowMs, pace),
       holds?.get(loginId(request.instanceId, login.key)) ?? 0,
     );
-    if (at <= nowMs) return { login: login.key };
-    retryAt = Math.min(retryAt, at);
+    if (at > nowMs) retryAt = Math.min(retryAt, at);
+    else if (place !== undefined && goesToAnother(request, place, login.key, nowMs, pace, logins))
+      retryAt = Math.min(retryAt, nowMs + ASK_AGAIN_MS);
+    else return { login: login.key };
   }
   return { retryAt, blocked: usable.length === 0 };
 };
@@ -232,6 +316,7 @@ export const takeStart = (
   const { by = "t3", pace = resumePace() } = options;
   const found = findStart(request, nowMs, options);
   if (found.login === undefined) return found;
+  clicked.delete(request.threadId);
   const booked = bookings.get(request.threadId);
   if (
     booked?.by === by &&
@@ -252,6 +337,12 @@ export const takeStart = (
     if (old.at <= nowMs - PROCESS_START_MS) bookings.delete(threadId);
   bookings.set(request.threadId, { start, by });
   return found;
+};
+
+/** A start of this thread was booked just now and is about to go out. */
+export const isBooked = (threadId: string, instanceId: string, nowMs: number): boolean => {
+  const start = bookings.get(threadId)?.start;
+  return start?.instanceId === instanceId && start.at > nowMs - HOLD_MS;
 };
 
 /** Whether the dashboard is about to start this thread, so that T3 leaves it alone until then. */
@@ -358,6 +449,71 @@ export const setWeeklyUse = (
   }
 };
 
+/**
+ * The dashboard got no place for a session a person clicked, and asks again at `askedAt`: then a
+ * free place is left to it by all that stand behind it.
+ */
+export const expectClick = (request: StartRequest, askedAt: number, nowMs: number): void => {
+  for (const [threadId, click] of clicked)
+    if (nowMs - click.askedAt > CLICK_GRACE_MS) clicked.delete(threadId);
+  clicked.set(request.threadId, { request, askedAt });
+};
+
+/** Who waits for a place, as the sweep read it, in any order. */
+export const setLine = (waiting: ReadonlyArray<InLine>, nowMs: number): void => {
+  line = { waiting, at: nowMs };
+};
+
+/** How many others can start now and get their place before the last of `asking`, all of one provider. */
+export const waitingAhead = (
+  asking: ReadonlyArray<{ readonly request: StartRequest; readonly place: LinePlace }>,
+  nowMs: number,
+  logins: LoginReader = loginReader(),
+): number => {
+  const last = asking.toSorted((a, b) => comparePlaces(a.place, b.place)).at(-1);
+  if (last === undefined) return 0;
+  const own = new Set(asking.map(({ request }) => request.threadId));
+  return ahead(last.request.instanceId, last.place, nowMs).filter(
+    (other) => !own.has(other.threadId) && logins(other).some(({ until }) => until <= nowMs),
+  ).length;
+};
+
+/** The sessions that wait for a limit, also those whose reset is still to come. */
+export const setStoppedSessions = (sessions: ReadonlyArray<StoppedSession>): void => {
+  stopped = sessions;
+};
+
+/** Null until the first sweep after a server start. */
+export const stoppedSessions = (): ReadonlyArray<StoppedSession> | null => stopped;
+
+/**
+ * Whether one of `sessions` waits for a place that `request` would take: on a login both can use
+ * now. So sessions stopped on Fable's own week do not hold up Opus.
+ */
+export const sessionsWaitFor = (
+  request: StartRequest,
+  sessions: ReadonlyArray<StoppedSession>,
+  nowMs: number,
+  logins: LoginReader = loginReader(),
+): boolean => {
+  const usable = (of: StartRequest) =>
+    logins(of)
+      .filter(({ until }) => until <= nowMs)
+      .map(({ key }) => key);
+  const own = new Set(usable(request));
+  return (
+    own.size > 0 &&
+    sessions.some(
+      (session) =>
+        session.dueAt <= nowMs &&
+        session.request.instanceId === request.instanceId &&
+        session.request.threadId !== request.threadId &&
+        !isBooked(session.request.threadId, session.request.instanceId, nowMs) &&
+        usable(session.request).some((key) => own.has(key)),
+    )
+  );
+};
+
 let resumeRunActive = false;
 
 /** One Resume all at a time: false while another is still working through its threads. */
@@ -377,5 +533,8 @@ export const resetResumePace = () => {
   bookings.clear();
   weeklyUse.clear();
   refusedUntil.clear();
+  line = { waiting: [], at: 0 };
+  stopped = null;
+  clicked.clear();
   resumeRunActive = false;
 };

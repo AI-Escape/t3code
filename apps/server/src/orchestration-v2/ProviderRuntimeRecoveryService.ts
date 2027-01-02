@@ -25,6 +25,7 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { goesOnAfterLimit } from "../t4/limitLine.ts";
 import {
   restartContinuationBlocked,
   restartContinuationRun,
@@ -589,12 +590,35 @@ export const make = Effect.gen(function* () {
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
+      // t4 fork (AI-885): a message that waits after a usage limit goes on by itself: no turn was cut
+      // before it, so there is nothing for a person to decide. A resume that was not sent yet is none.
+      const mayGoOn = queuedRuns.some(
+        (run) =>
+          run.queueHeld !== true &&
+          (run.waitsInLineSince !== undefined ||
+            projection.thread.limitRecovery?.autoResume === true),
+      );
+      const ranBefore = mayGoOn
+        ? (yield* projections.getThreadRecords(projection.thread.id, ["runs"]).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderRuntimeRecoveryError({
+                  operation: "read-projections",
+                  threadId: projection.thread.id,
+                  cause,
+                }),
+            ),
+          )).runs.filter(
+            (run) => run.startedAt !== null || run.usageLimitContinuationOfRunId === undefined,
+          )
+        : [];
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        if (goesOnAfterLimit(projection.thread, run, ranBefore)) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",

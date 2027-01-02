@@ -264,6 +264,16 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly providerSessionId?: ProviderSessionId | null;
 };
 
+/** t4 fork (AI-885): a session that waits for its turn in the line after a usage limit. */
+export interface ProjectionWaitingStart {
+  readonly thread: OrchestrationV2AppThread;
+  /** The queued message that waits longest, and its run. */
+  readonly run: OrchestrationV2Run;
+  readonly message: OrchestrationV2ConversationMessage;
+  /** The session its last turn ran on, which names the Codex login. */
+  readonly providerSessionId: ProviderSessionId | null;
+}
+
 type LimitRecoveryRow = ProjectionLimitRecoveryCandidate & { readonly latestRunModel: string };
 
 export type ProjectionThreadPullRequests = Pick<
@@ -955,6 +965,11 @@ export interface ProjectionStoreV2Shape {
   readonly getLimitRecoveryWakeAt: (
     now: DateTime.Utc,
   ) => Effect.Effect<number | null, ProjectionStoreV2Error>;
+  /** t4 fork (AI-885): idle threads with a message in the line; `waitsInLine` spells it in code. */
+  readonly getWaitingStarts: Effect.Effect<
+    ReadonlyArray<ProjectionWaitingStart>,
+    ProjectionStoreV2Error
+  >;
   readonly getSettlementCandidates: (
     threadId?: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ProjectionSettlementCandidate>, ProjectionStoreV2Error>;
@@ -6990,6 +7005,64 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         INDEXED BY orchestration_v2_projection_runs_recovery_idx
       WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
     `;
+
+    const getWaitingStarts: ProjectionStoreV2Shape["getWaitingStarts"] = Effect.gen(function* () {
+      const rows = yield* sql<{
+        readonly run_json: string;
+        readonly thread_json: string;
+        readonly message_json: string;
+        readonly provider_session_id: string | null;
+      }>`
+        SELECT waiting.payload_json AS run_json, t.payload_json AS thread_json,
+          message.payload_json AS message_json,
+          (
+            SELECT active.provider_session_id
+            FROM orchestration_v2_projection_provider_threads active
+            WHERE active.provider_thread_id = json_extract(t.payload_json, '$.activeProviderThreadId')
+          ) AS provider_session_id
+        FROM (${recoveryRuns}) AS waiting
+        JOIN orchestration_v2_projection_threads t ON t.thread_id = waiting.thread_id
+        JOIN orchestration_v2_projection_messages message
+          ON message.message_id = json_extract(waiting.payload_json, '$.userMessageId')
+        WHERE waiting.status = 'queued'
+          AND json_extract(waiting.payload_json, '$.waitsInLineSince') IS NOT NULL
+          AND json_extract(waiting.payload_json, '$.queueHeld') IS NOT 1
+          AND t.archived_at IS NULL AND t.deleted_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs other
+            WHERE other.thread_id = waiting.thread_id
+              AND (
+                other.status IN ('preparing', 'starting', 'running', 'waiting')
+                OR (
+                  other.completed_at >= json_extract(waiting.payload_json, '$.requestedAt')
+                  AND NOT (
+                    other.status = 'cancelled'
+                    AND json_extract(other.payload_json, '$.startedAt') IS NULL
+                  )
+                )
+              )
+          )
+        ORDER BY json_extract(waiting.payload_json, '$.waitsInLineSince'), waiting.thread_id
+      `;
+      const starts = new Map<ThreadId, ProjectionWaitingStart>();
+      for (const row of rows) {
+        const run = yield* decodeRunPayload(row.run_json);
+        if (starts.has(run.threadId)) continue;
+        starts.set(run.threadId, {
+          thread: yield* decodeThreadPayload(row.thread_json),
+          run,
+          message: yield* decodeMessagePayload(row.message_json),
+          providerSessionId:
+            row.provider_session_id === null
+              ? null
+              : ProviderSessionId.make(row.provider_session_id),
+        });
+      }
+      return [...starts.values()];
+    }).pipe(
+      Effect.withSpan("ProjectionStore.getWaitingStarts"),
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
 
     // An OR here parses every idle thread's payload. Collect rowids from the two
     // indexes so SQLite reads each matching provider thread once, in table order.
@@ -14004,6 +14077,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getProviderControlContext: readOnReader(getProviderControlContext),
       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
+      getWaitingStarts: getWaitingStarts.pipe(NodeSqliteClient.readOnly),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readHydratedOnReader(getThreadSnapshot),

@@ -295,7 +295,8 @@ const make = Effect.gen(function* () {
         ? message
         : yield* withNotes(target, message, atFirst.queued && atFirst.running);
     const describeHow = (
-      delivery: ThreadManagementService.ThreadManagementSendResult["delivery"],
+      { delivery, run }: ThreadManagementService.ThreadManagementSendResult,
+      to: OrchestrationV2ThreadShell,
       queuedWhileRunning: boolean,
     ) =>
       delivery === "restarted"
@@ -305,7 +306,12 @@ const make = Effect.gen(function* () {
           : delivery === "queued"
             ? queuedWhileRunning
               ? "it is mid-turn; the message waits until that turn ends, so nothing it runs is cut (pass interrupt to cut in)"
-              : "it was starting a turn; the message is queued right behind it"
+              : // t4 fork (AI-885). Absent where a test answers without a run.
+                run?.waitsInLineSince !== undefined
+                ? "it was idle, and threads that a usage limit stopped are going on a few at a time; the message waits for its turn among them, then starts it by itself"
+                : !isRunning(to) && to.lastErrorClass === "usage_limit"
+                  ? "a usage limit stopped it; T3 resumes it by itself, and it reads the message right after that"
+                  : "it was starting a turn; the message is queued right behind it"
             : "delivered";
 
     const sendAs = Effect.fnUntraced(function* (
@@ -338,7 +344,7 @@ const make = Effect.gen(function* () {
       return {
         messageId,
         delivery: sent.delivery,
-        how: describeHow(sent.delivery, queued && running),
+        how: describeHow(sent, to, queued && running),
       };
     });
 

@@ -23,7 +23,7 @@ import {
   resetCodexAccountState,
   resolveCodexReusableSessionId,
 } from "./codexAccounts.ts";
-import { limitResumeOrder } from "./limitResumeOrder.ts";
+import { comparePlaces, limitResumePlaces, type WaitingThread } from "./limitResumeOrder.ts";
 import {
   bookedLogin,
   cancelStart,
@@ -484,7 +484,10 @@ describe("t4 limit resume order", () => {
     open: [],
     live: [],
   };
-  const order = limitResumeOrder(world, ({ releaseManagers }, { id }) => releaseManagers.has(id));
+  const placeOf = limitResumePlaces(world, ({ releaseManagers }, { id }) =>
+    releaseManagers.has(id),
+  );
+  const order = (a: WaitingThread, b: WaitingThread) => comparePlaces(placeOf(a), placeOf(b));
   const notInWorld = stopped("not-in-world", RESET - 3.5 * HOUR);
   const expected = [
     // A release manager and its helpers, oldest stop first.
@@ -522,7 +525,7 @@ describe("t4 limit resume order", () => {
     ];
     const batches = [0, 1, 2, 3, 4].map((slot) => {
       const sweep = (at: number) =>
-        resumed(limitRecoveryCommands(waiting, true, at, false, new Map(), order));
+        resumed(limitRecoveryCommands(waiting, true, at, false, new Map(), placeOf));
       const started = sweep(RESET + slot * 5 * MIN);
       waiting = waiting.filter(({ id }) => !started.includes(id));
       expect(sweep(RESET + slot * 5 * MIN + 5_000)).toEqual([]);

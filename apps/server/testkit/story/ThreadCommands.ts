@@ -111,6 +111,7 @@ interface SendOptions {
   readonly deliveryIntent?: "auto" | "steer" | "restart";
   readonly freshContext?: boolean;
   readonly scheduledTaskId?: ScheduledTaskId;
+  readonly timerDueAt?: string;
   readonly notification?: OrchestrationV2Notification;
   readonly explicitQueue?: true;
   /** For a message that the server sends under an id of its own, such as a card's answer. */
@@ -141,6 +142,7 @@ const dispatchMessage = (
   ...(options.deliveryIntent === undefined ? {} : { deliveryIntent: options.deliveryIntent }),
   ...(options.freshContext === undefined ? {} : { freshContext: options.freshContext }),
   ...(options.scheduledTaskId === undefined ? {} : { scheduledTaskId: options.scheduledTaskId }),
+  ...(options.timerDueAt === undefined ? {} : { timerDueAt: options.timerDueAt }),
   ...(options.notification === undefined ? {} : { notification: options.notification }),
   ...(options.explicitQueue === undefined ? {} : { explicitQueue: options.explicitQueue }),
   dispatchMode,
